@@ -1,0 +1,39 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+@font-face {
+  font-family: "Schibsted Grotesk";
+  src: url(/SchibstedGrotesk-Variable.ttf) format("truetype");
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light dark;
+  --ink: light-dark(#171c24, #f3f6fb);
+  --muted: light-dark(#5c697d, #a9b5c5);
+  --paper: light-dark(#fff, #12151b);
+  --line: light-dark(#e0e6ef, #383e4a);
+  font: 16px/1.5 system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+}
+
+body { margin: 0; min-height: 100svh; display: grid; place-items: center }
+main { width: min(25rem, calc(100vw - 40px)); padding: clamp(24px, 6vh, 68px) 0 }
+header, h1 { font-family: "Schibsted Grotesk", system-ui, sans-serif }
+header { display: flex; align-items: center; gap: 10px; font-size: 1.18rem; font-weight: 720; letter-spacing: -.04em }
+header span span { color: var(--muted); font-weight: 500 }
+h1 { margin: 34px 0 11px; font-size: clamp(1.7rem, 6vw, 2rem); line-height: 1.12; font-weight: 670; letter-spacing: -.045em; text-wrap: balance }
+p { color: var(--muted); margin: 0; text-wrap: pretty; overflow-wrap: anywhere }
+strong { color: var(--ink); font-weight: 560 }
+button { cursor: pointer; font: inherit }
+#origin { margin-top: 20px; font: .9rem/1.45 ui-monospace, monospace; color: var(--ink) }
+#auth:not(:empty), #confirm { margin-top: 26px }
+#auth { max-width: 100%; margin-inline: auto }
+#account { padding: 14px 0; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 12px; font-size: .94rem; overflow-wrap: anywhere }
+#continue { width: 100%; padding: 12px; font-weight: 570; font-size: .96rem; border: 0; border-radius: 11px; background: var(--ink); color: var(--paper) }
+#continue:hover { opacity: .88 }
+#continue:disabled { opacity: .6; cursor: wait }
+#continue:focus-visible { outline: 2px solid currentColor; outline-offset: -5px }
+#footnote { margin: 20px auto 0; text-align: center; font-size: .85rem; max-width: 34ch }
+@media (prefers-color-scheme: dark) {
+  header img { outline: 1px solid var(--line); border-radius: 23% }
+}
