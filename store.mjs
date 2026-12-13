@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-import { createHash, ECDH } from "node:crypto";
+import { createHash, ECDH, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { validWebOrigin } from "./clerk.mjs";
 
 export class Rejected extends Error {
   constructor(status) {
@@ -22,6 +23,11 @@ const validSnapshot = v => encoded(v, 40, 4 * 1024 * 1024);
 const maxDevices = 32;
 const linkTTL = 10 * 60 * 1000;
 
+// Match the picker's HTTP form destinations. CSP cannot name an IPv6 literal.
+function validHostOrigin(value) {
+  return validWebOrigin(value) && !value.startsWith("http://[") && !value.startsWith("https://[::ffff:");
+}
+
 function deviceId(publicKey) {
   requireThat(encoded(publicKey, 87, 87));
   try {
@@ -37,6 +43,7 @@ function deviceId(publicKey) {
 // never clears its expiry. Only the first computer or an approver can do that.
 export function openStore(path) {
   const db = new DatabaseSync(path);
+  const tickets = new Map();
   db.exec(`
     PRAGMA foreign_keys = ON;
     PRAGMA journal_mode = WAL;
@@ -48,7 +55,7 @@ export function openStore(path) {
     CREATE TABLE IF NOT EXISTS devices (
       id TEXT PRIMARY KEY, auth TEXT UNIQUE NOT NULL, publicKey TEXT NOT NULL,
       name TEXT NOT NULL, expires INTEGER, account TEXT, manager INTEGER NOT NULL DEFAULT 0,
-      operator INTEGER NOT NULL DEFAULT 0,
+      operator INTEGER NOT NULL DEFAULT 0, webOrigin TEXT,
       approvedBy TEXT, keyBox TEXT, keySender TEXT
     );
     CREATE INDEX IF NOT EXISTS membership ON devices(account);
@@ -60,10 +67,13 @@ export function openStore(path) {
     );
   `);
   const statement = sql => db.prepare(sql);
+  if (!statement("PRAGMA table_info(devices)").all().some(column => column.name === "webOrigin")) {
+    db.exec("ALTER TABLE devices ADD COLUMN webOrigin TEXT");
+  }
   const find = id => statement("SELECT * FROM devices WHERE id = ?").get(id);
   const state = account => statement("SELECT revision,epoch FROM accounts WHERE id = ?").get(account);
   const roster = (account, now) => statement(`
-    SELECT id,publicKey,name,expires,approvedBy,manager,operator,keyBox IS NOT NULL AS sidebar
+    SELECT id,publicKey,name,expires,approvedBy,manager,operator,webOrigin,keyBox IS NOT NULL AS sidebar
     FROM devices WHERE account = ? AND (expires IS NULL OR expires > ?) ORDER BY rowid
   `).all(account, now);
 
@@ -79,8 +89,9 @@ export function openStore(path) {
     }
   }
 
-  function link(auth, { publicKey, name, operator = false }, now) {
+  function link(auth, { publicKey, name, operator = false, webOrigin }, now) {
     requireThat(typeof operator === "boolean");
+    requireThat(webOrigin === undefined || (operator && validHostOrigin(webOrigin)));
     const id = deviceId(publicKey);
     requireThat(typeof name === "string" && name.trim() === name && name.length >= 1 &&
       name.length <= 60 && !/[\p{Cc}\p{Cf}]/u.test(name));
@@ -89,14 +100,43 @@ export function openStore(path) {
     const previous = find(id);
     if (previous) {
       requireThat(previous.auth === auth && previous.expires && previous.name === name &&
-        !!previous.operator === operator, 409);
+        !!previous.operator === operator && previous.webOrigin === (webOrigin ?? null), 409);
       return { id, expires: previous.expires };
     }
     requireThat(statement("SELECT COUNT(*) AS n FROM devices WHERE expires IS NOT NULL").get().n < 1000, 429);
     const expires = now + linkTTL;
-    requireThat(statement(`INSERT OR IGNORE INTO devices(id,auth,publicKey,name,expires,operator)
-      VALUES (?,?,?,?,?,?)`).run(id, auth, publicKey, name, expires, Number(operator)).changes, 409);
+    requireThat(statement(`INSERT OR IGNORE INTO devices(id,auth,publicKey,name,expires,operator,webOrigin)
+      VALUES (?,?,?,?,?,?,?)`).run(id, auth, publicKey, name, expires, Number(operator), webOrigin ?? null).changes, 409);
     return { id, expires };
+  }
+
+  function hosts(account) {
+    return statement(`
+      SELECT id,name,webOrigin FROM devices
+      WHERE account = ? AND operator = 1 AND expires IS NULL AND (manager = 1 OR approvedBy IS NOT NULL)
+        AND webOrigin IS NOT NULL ORDER BY name COLLATE NOCASE, webOrigin
+    `).all(account).filter(row => validHostOrigin(row.webOrigin));
+  }
+
+  function open(account, id, now = Date.now()) {
+    const host = hosts(account).find(row => row.id === id);
+    requireThat(host, 404);
+    for (const [hash, entry] of tickets) if (entry.expires <= now) tickets.delete(hash);
+    requireThat(tickets.size < 1000, 429);
+    const ticket = randomBytes(32).toString("base64url");
+    tickets.set(digest(ticket), { account, id, webOrigin: host.webOrigin, expires: now + 60_000 });
+    return { ticket, webOrigin: host.webOrigin };
+  }
+
+  function redeem(d, body, now) {
+    const { ticket, webOrigin } = body;
+    requireThat(Object.keys(body).length === 2 && validId(ticket) && validHostOrigin(webOrigin));
+    const hash = digest(ticket);
+    const entry = tickets.get(hash);
+    requireThat(entry && entry.expires > now && entry.id === d.id && entry.account === d.account &&
+      entry.webOrigin === webOrigin && hosts(d.account).some(row => row.id === d.id && row.webOrigin === webOrigin), 403);
+    tickets.delete(hash);
+    return { accountId: d.account };
   }
 
   function identify(id, account, now = Date.now()) {
@@ -124,12 +164,14 @@ export function openStore(path) {
       .map(row => ({
         id: row.id, publicKey: row.publicKey, name: row.name, pending: !!row.expires,
         sidebar: !!row.sidebar, manager: !!row.manager, operator: !!row.operator, approvedBy: row.approvedBy,
+        webOrigin: row.webOrigin,
       }));
     const grants = statement(`
       SELECT g.id, g.box, s.publicKey AS sender FROM deliveries g
       JOIN devices s ON s.id = g.sender WHERE recipient = ? AND g.expires > ?
     `).all(d.id, now);
     return { status: "connected", manager: !!d.manager, devices, grants,
+      ...(d.operator ? { accountId: d.account } : {}),
       ...(d.keyBox ? { ...current, key: { box: d.keyBox, sender: d.keySender } } : {}) };
   }
 
@@ -220,6 +262,11 @@ export function openStore(path) {
       statement("DELETE FROM devices WHERE account=? AND operator=1 AND approvedBy=?").run(d.account, id);
       statement("DELETE FROM devices WHERE id=? AND account=?").run(id, d.account);
     });
+    // Removing a manager also removes its operators. Re-enrollment can reuse a public key.
+    const published = new Set(hosts(d.account).map(host => host.id));
+    for (const [hash, entry] of tickets) {
+      if (entry.account === d.account && !published.has(entry.id)) tickets.delete(hash);
+    }
   }
 
   function dispatch(d, action, body, now = Date.now()) {
@@ -231,6 +278,7 @@ export function openStore(path) {
     }
     if (action === "start") return start(d, body);
     requireThat(!d.expires && d.account, 403);
+    if (action === "redeem") return redeem(d, body, now);
     if (action === "approve") return approve(d, body, now);
     if (action === "remove") return remove(d, body, now);
     if (action === "accept") {
@@ -252,5 +300,5 @@ export function openStore(path) {
       WHERE id=? AND revision=?`).run(box, d.account, revision).changes, 409);
   }
 
-  return { link, identify, device, dispatch, close: () => db.close() };
+  return { link, identify, hosts, open, device, dispatch, close: () => db.close() };
 }

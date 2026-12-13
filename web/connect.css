@@ -25,10 +25,24 @@ h1 { margin: 34px 0 11px; font-size: clamp(1.7rem, 6vw, 2rem); line-height: 1.12
 p { color: var(--muted); margin: 0; text-wrap: pretty; overflow-wrap: anywhere }
 strong { color: var(--ink); font-weight: 560 }
 button { cursor: pointer; font: inherit }
-#origin { margin-top: 20px; font: .9rem/1.45 ui-monospace, monospace; color: var(--ink) }
-#auth:not(:empty), #confirm { margin-top: 26px }
+#auth:not(:empty), #account, #hosts { margin-top: 26px }
 #auth { max-width: 100%; margin-inline: auto }
-#account { padding: 14px 0; border-top: 1px solid var(--line); display: flex; align-items: center; gap: 12px; font-size: .94rem; overflow-wrap: anywhere }
+#account:not([hidden]) { padding: 8px 0; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--muted); font-size: .9rem; overflow-wrap: anywhere }
+#sign-out, #cancel { background: none; border: 0; padding: 11px 0; white-space: nowrap; color: var(--ink); text-underline-offset: 3px; font-size: .9rem; font-weight: 550 }
+#sign-out:hover { text-decoration: underline }
+#cancel:not([hidden]) { display: block; width: fit-content; margin: 8px auto 0 }
+#hosts { list-style: none; padding: 0; margin-bottom: 0 }
+#hosts li + li { margin-top: 10px }
+#hosts button { display: grid; width: 100%; text-align: left; background: none; grid-template-columns: 1fr auto; align-items: center; gap: 2px 14px; padding: 14px 18px; border: 1px solid var(--line); border-radius: 12px; color: var(--ink); overflow-wrap: anywhere }
+#hosts button:hover { border-color: var(--muted) }
+#hosts button::after { content: "→"; grid-column: 2; grid-row: 1 / 3; font-size: 1.25rem }
+#hosts span { font-size: .88rem; color: var(--muted); text-wrap: balance }
+#hosts button:focus-visible, #sign-out:focus-visible, #cancel:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px }
+@media (max-width: 390px) {
+  #hosts button { padding: 12px 14px }
+  #hosts button::after { grid-row: 1; line-height: 1 }
+  #hosts span { grid-column: 1 / -1; font-size: .84rem }
+}
 #continue { width: 100%; padding: 12px; font-weight: 570; font-size: .96rem; border: 0; border-radius: 11px; background: var(--ink); color: var(--paper) }
 #continue:hover { opacity: .88 }
 #continue:disabled { opacity: .6; cursor: wait }

@@ -3,8 +3,8 @@
 
 const get = id => document.getElementById(id);
 const slot = "connect-request";
-const id = location.hash ? location.hash.slice(1) : sessionStorage.getItem(slot);
-const valid = /^[\w-]{43}$/.test(id ?? "");
+const pairing = location.pathname === "/sign-in";
+const id = pairing && (location.hash ? location.hash.slice(1) : sessionStorage.getItem(slot));
 
 // Persist only the public-key fingerprint across Clerk's redirect. The device
 // credential and the private key never enter the page or its URLs.
@@ -12,15 +12,25 @@ if (location.hash) history.replaceState(null, "", location.pathname + location.s
 window.addEventListener("hashchange", () => {
   if (/^#[\w-]{43}$/.test(location.hash)) location.reload();
 });
-if (location.pathname === "/sign-in" && valid) {
-  sessionStorage.setItem(slot, id);
-  show("Signing in…", "Opening a secure sign-in for this computer.");
+window.addEventListener("pageshow", event => {
+  if (event.persisted) location.reload();
+});
+if (pairing && !/^[\w-]{43}$/.test(id ?? "")) {
+  sessionStorage.removeItem(slot);
+  show("Connect a computer", "In Nostreka, open Tools → Connected computers and choose Sign in on the computer you want to connect.");
+  get("cancel").textContent = "Go to hosts";
+  get("cancel").hidden = false;
+} else {
+  if (pairing) {
+    sessionStorage.setItem(slot, id);
+    get("cancel").hidden = false;
+    get("cancel").onclick = () => sessionStorage.removeItem(slot);
+  } else {
+    sessionStorage.removeItem(slot);
+  }
   signIn().catch(() => {
     show("Sign-in is unavailable", "Reload this page to try again. Your tabs and host access haven’t changed.");
   });
-} else {
-  get("origin").textContent = location.origin;
-  get("origin").hidden = false;
 }
 
 function show(title, detail) {
@@ -63,36 +73,53 @@ async function signIn() {
     colorNeutral: dark ? "#ffffff" : "#171c24",
     borderRadius: "0.68rem", fontFamily: "system-ui, sans-serif",
   } };
-  const returnTo = location.origin + "/sign-in";
+  const returnTo = location.origin + location.pathname;
   await clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor }, appearance,
     signInForceRedirectUrl: returnTo, signUpForceRedirectUrl: returnTo,
-    afterSignOutUrl: returnTo, telemetry: { disabled: true } });
-  get("footnote").hidden = false;
+    afterSignOutUrl: location.origin + "/", telemetry: { disabled: true } });
+  get("footnote").hidden = !pairing;
   if (!clerk.session) {
     clerk.addListener(({ session }) => {
       if (session?.status === "active") location.replace(returnTo);
     });
-    get("message").hidden = true;
+    if (pairing) get("message").hidden = true;
+    else show("Open a host", "Sign in to see your approved hosts on the private network.");
     clerk.mountSignIn(get("auth"), { routing: "virtual", forceRedirectUrl: returnTo,
       signUpForceRedirectUrl: returnTo, withSignUp: true });
     return;
   }
-  show("Finish signing in", "Continue only if you started this request in Connected computers.");
-  get("confirm").hidden = false;
+  const session = clerk.session;
+  const signOut = get("sign-out");
+  clerk.addListener(({ session: active }) => {
+    if (active?.id !== session.id) location.replace("/");
+  });
+  get("account").hidden = false;
   get("who").textContent = clerk.user.primaryEmailAddress?.emailAddress ||
     clerk.user.fullName || clerk.user.username || "Signed in";
-  clerk.mountUserButton(get("user"));
+  signOut.onclick = async () => {
+    sessionStorage.removeItem(slot);
+    get("hosts").replaceChildren();
+    get("continue").hidden = true;
+    signOut.disabled = true;
+    show("Signing out…", "");
+    try {
+      await clerk.signOut();
+    } catch {
+      show("Couldn’t sign out", "Check your connection and try again.");
+      signOut.disabled = false;
+    }
+  };
+  if (!pairing) return listHosts(session);
+
+  show("Finish signing in", "Continue only if you started this request in Connected computers.");
   const button = get("continue");
+  button.hidden = false;
   button.addEventListener("click", async () => {
     button.disabled = true;
+    get("cancel").hidden = true;
+    signOut.disabled = true;
     try {
-      const token = await clerk.session.getToken();
-      if (!token) throw new Error();
-      const response = await fetch("/v1/identify", {
-        method: "POST", redirect: "error", credentials: "omit",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-        body: JSON.stringify({ id }),
-      });
+      const response = await post(session, "identify", { id });
       if ([410, 409].includes(response.status)) {
         show("Start a new request", "This request has expired or was already used. Open Connected computers to try again.");
       } else if (response.status === 204) {
@@ -101,12 +128,86 @@ async function signIn() {
         throw new Error();
       }
       sessionStorage.removeItem(slot);
-      clerk.unmountUserButton(get("user"));
-      get("confirm").hidden = true;
+      button.hidden = true;
       get("footnote").hidden = true;
     } catch {
       show("Couldn’t finish sign-in", "Check your connection and try again.");
       button.disabled = false;
+      get("cancel").hidden = false;
+    } finally {
+      signOut.disabled = false;
     }
   });
+}
+
+async function post(session, action, body) {
+  const token = await session.getToken();
+  if (!token) throw new Error();
+  return fetch("/v1/" + action, {
+    method: "POST", redirect: "error", credentials: "omit",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+    body: JSON.stringify(body),
+  });
+}
+
+async function listHosts(session) {
+  show("Your hosts", "Loading approved hosts…");
+  try {
+    const response = await post(session, "hosts", {});
+    if (!response.ok) throw new Error();
+    const { hosts } = await response.json();
+    if (get("sign-out").disabled) return;
+    if (!hosts.length) {
+      show("No hosts yet", "Approve a host with a web address in Connected computers, then reload this page.");
+      return;
+    }
+    show("Open a host", "Connect to your private network first. Each host checks your access.");
+    const list = get("hosts");
+    for (const { id, name, webOrigin } of hosts) {
+      const item = document.createElement("li");
+      const button = document.createElement("button");
+      const label = document.createElement("strong");
+      const address = document.createElement("span");
+      label.textContent = name;
+      for (const part of webOrigin.split(/(?<=\.)/)) address.append(part, document.createElement("wbr"));
+      button.type = "button";
+      button.setAttribute("aria-label", name + " · " + webOrigin);
+      button.onclick = () => openHost(session, id, webOrigin);
+      button.append(label, address);
+      item.append(button);
+      list.append(item);
+    }
+    list.hidden = false;
+  } catch {
+    if (!get("sign-out").disabled) show("Couldn’t load hosts", "Check your connection and reload this page to try again.");
+  }
+}
+
+async function openHost(session, id, webOrigin) {
+  const signOut = get("sign-out");
+  if (signOut.disabled) return;
+  signOut.disabled = true;
+  try {
+    const response = await post(session, "open", { id });
+    if (!response.ok) throw new Error();
+    const result = await response.json();
+    if (result.webOrigin !== webOrigin || new URL(webOrigin).origin !== webOrigin ||
+        typeof result.ticket !== "string" || !/^[\w-]{43}$/.test(result.ticket)) throw new Error();
+    const form = document.createElement("form");
+    form.hidden = true;
+    form.method = "post";
+    form.action = webOrigin + "/connect";
+    const field = document.createElement("input");
+    field.type = "hidden";
+    field.name = "ticket";
+    field.value = result.ticket;
+    form.append(field);
+    document.body.append(form);
+    form.submit();
+    form.remove();
+  } catch {
+    show("Couldn’t open host", "Check your connection and reload this page to try again.");
+  } finally {
+    signOut.disabled = false;
+  }
 }

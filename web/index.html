@@ -13,15 +13,17 @@
     <main>
       <header><img src="/nostreka.svg" alt="" width="34" height="34"><span>Nostreka <span>Connect</span></span></header>
       <section id="message" aria-live="polite">
-        <h1 id="title">Connect a computer</h1>
-        <p id="detail">In Nostreka, open <strong>Tools → Connected computers</strong> and choose Sign in on the computer you want to connect.</p>
-        <p id="origin" hidden></p>
+        <h1 id="title">Signing in…</h1>
+        <p id="detail"></p>
       </section>
       <div id="auth"></div>
-      <div id="confirm" hidden>
-        <div id="account"><div id="user"></div><span id="who"></span></div>
-        <button id="continue" type="button">Continue in Nostreka</button>
+      <ul id="hosts" hidden></ul>
+      <div id="account" hidden>
+        <span id="who"></span>
+        <button id="sign-out" type="button">Sign out</button>
       </div>
+      <button id="continue" type="button" hidden>Continue in Nostreka</button>
+      <a id="cancel" href="/" hidden>Cancel</a>
       <p id="footnote" hidden>Signing in alone doesn’t share tabs or allow access to a host.</p>
       <noscript>Enable JavaScript to sign in.</noscript>
     </main>

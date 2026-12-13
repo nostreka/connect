@@ -75,19 +75,24 @@ export function createConnect({ path, origin, publishableKey, audience }, verify
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "DENY");
     try {
+      if (req.method === "GET" && req.url === "/healthz") return reply(res, 200, { ok: true });
       requireThat(req.headers.host === host, 421);
       if (req.method === "GET") {
         const path = req.url.split("?")[0];
         if (path === "/config") return reply(res, 200, { issuer, publishableKey });
         const asset = assets.get(path);
         requireThat(asset, 404);
+        // A no-referrer policy would send Origin: null on the host form POST.
+        if (path === "/") res.setHeader("Referrer-Policy", "strict-origin");
+        const hostForms = path === "/" ? " https://*:*/connect http://localhost:*/connect http://127.0.0.1:*/connect" : "";
         res.setHeader("Content-Security-Policy", [
           "default-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
           "script-src 'self' " + issuer + " https://challenges.cloudflare.com https://cdn.protect.clerk.com",
           "connect-src 'self' " + issuer + " https://*.protect.clerk.com:*", "font-src 'self' data:",
           "img-src 'self' data: https://img.clerk.com " + issuer,
           "style-src 'self' 'unsafe-inline'", "worker-src 'self' blob:",
-          "form-action 'self' " + issuer, "frame-src 'self' " + issuer + " https://challenges.cloudflare.com",
+          "form-action 'self' " + issuer + hostForms,
+          "frame-src 'self' " + issuer + " https://challenges.cloudflare.com",
         ].join("; "));
         res.writeHead(200, { "Content-Type": asset.type });
         return res.end(asset.bytes);
@@ -96,18 +101,23 @@ export function createConnect({ path, origin, publishableKey, audience }, verify
       requireThat(req.method === "POST" && /^\/v1\/[a-z]+$/.test(req.url), 404);
       const action = req.url.slice(4);
       const token = /^Bearer ([\w.=-]+)$/.exec(req.headers.authorization)?.[1];
-      requireThat(token && (action === "identify" || validId(token)), 401);
+      const sessionAction = ["identify", "hosts", "open"].includes(action);
+      requireThat(token && (sessionAction || validId(token)), 401);
       const large = ["start", "write", "remove", "approve"].includes(action);
       const body = await parseBody(req, large ? 4 * 1024 * 1024 + 70 * 1024 : 70 * 1024);
-      if (action === "identify") {
+      if (sessionAction) {
         requireThat(req.headers.origin === origin, 403);
-        requireThat(validId(body.id));
+        const fields = Object.keys(body).length;
+        requireThat(action === "hosts" ? fields === 0 : validId(body.id));
+        if (action === "open") requireThat(fields === 1);
         let account;
         try {
           account = await checkSession(token);
         } catch {
           throw new Rejected(401);
         }
+        if (action === "hosts") return reply(res, 200, { hosts: store.hosts(account) });
+        if (action === "open") return reply(res, 200, store.open(account, body.id));
         store.identify(body.id, account);
         return reply(res, 204);
       }
@@ -135,11 +145,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   process.umask(0o077);
   const port = Number(process.env.PORT ?? 8765);
   const origin = process.env.CONNECT_ORIGIN ?? "http://127.0.0.1:" + port;
+  const bind = process.env.CONNECT_BIND ?? "127.0.0.1";
+  if (bind !== "127.0.0.1" && (bind !== "0.0.0.0" || !origin.startsWith("https://"))) {
+    throw new Error("Use loopback or configure a private HTTPS proxy.");
+  }
   const dir = resolve(process.env.CONNECT_DATA_DIR ?? "data");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const server = createConnect({
     origin, publishableKey: process.env.CLERK_PUBLISHABLE_KEY,
     audience: process.env.CLERK_AUDIENCE, path: join(dir, "connect.sqlite"),
   });
-  server.listen(port, "127.0.0.1", () => console.log("Connect listening on port " + port));
+  server.listen(port, bind, () => console.log("Connect listening on port " + port));
 }

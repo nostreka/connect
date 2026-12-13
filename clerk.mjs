@@ -2,10 +2,14 @@
 import { createHash } from "node:crypto";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
+export function validWebOrigin(value) {
+  const url = typeof value === "string" && URL.parse(value);
+  return !!url && value === url.origin && (url.protocol === "https:" ||
+    (url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)));
+}
+
 export function webOrigin(value) {
-  const url = new URL(value);
-  if (value !== url.origin || (url.protocol !== "https:" &&
-      !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
+  if (!validWebOrigin(value)) {
     throw new Error("Use an HTTPS origin or an HTTP loopback origin without a trailing slash.");
   }
   return value;
