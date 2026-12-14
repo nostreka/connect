@@ -123,15 +123,22 @@ test("a separate web home needs the same live host identity and browser", { time
   const browser = () => link(false, "one", undefined, undefined, { web: true });
   const web = browser(), other = browser();
   const tag = opaque();
-  async function pair(service, device, identity) {
-    const host = link(true, "one", undefined, undefined, { services: [service] });
-    manager.call("approve", { id: host.id, trustOperator: true });
+  const homeOperator = link(true, "one", undefined, undefined, { services: ["tet"] });
+  manager.call("approve", { id: homeOperator.id, trustOperator: true });
+  function route(service, device, operator) {
+    if (!operator) {
+      operator = link(true, "one", undefined, undefined, { services: [service] });
+      manager.call("approve", { id: operator.id, trustOperator: true });
+    }
     const id = opaque(), a = opaque(), b = opaque();
-    const grant = { id, host: host.id, device: device.id, service, hostBox: opaque(96), deviceBox: opaque(96),
+    const grant = { id, host: operator.id, device: device.id, service, hostBox: opaque(96), deviceBox: opaque(96),
       hostAuth: digest(a), deviceAuth: digest(b) };
     if (manager.call("status").devices.find(d => d.id === device.id).pending) {
       manager.call("approve", { id: device.id, routes: [grant] });
     } else manager.call("grant", grant);
+    return { id, a, b, service };
+  }
+  async function connect({ id, a, b, service }, identity) {
     function socket(token) {
       const ws = new WebSocket("ws://" + address + "/v1/relay");
       t.after(() => ws.terminate());
@@ -147,17 +154,61 @@ test("a separate web home needs the same live host identity and browser", { time
     const bound = await Promise.race([closed, once(operator, "message").then(([data]) => data.toString())]);
     return { id, bound, closed };
   }
-  const host = await pair("host", web, tag);
+  const hostRoute = route("host", web);
+  const otherHome = route("tet", other, homeOperator);
+  const webHome = route("tet", web, homeOperator);
+  const host = await connect(hostRoute, tag);
   assert.equal(host.bound, host.id);
-  assert.equal((await pair("tet", other, tag)).bound, 4000);
-  assert.equal((await pair("tet", web, opaque())).bound, 4000);
-  const home = await pair("tet", web, tag);
+  assert.equal((await connect(otherHome, tag)).bound, 4000);
+  assert.equal((await connect(webHome, opaque())).bound, 4000);
+  const home = await connect(webHome, tag);
   assert.equal(home.bound, host.id);
   manager.call("revoke", { id: host.id });
   tunnel.invalidate();
   assert.equal(await host.closed, 4003);
   assert.equal(await home.closed, 4000);
-  assert.equal((await pair("tet", web, tag)).bound, 4000);
+  assert.equal((await connect(webHome, tag)).bound, 4000);
+});
+
+// An account can have only one active Tet home across tet and tools routes until the last active route is revoked.
+test("one active Tet home per account allows many devices and executors, and blocks switching until disconnected", t => {
+  const { link } = directory(t);
+  const owner = link();
+  owner.call("start");
+  const homeA = link(true, "one", undefined, undefined, { services: ["tet"] });
+  const homeB = link(true, "one", undefined, undefined, { services: ["tet"] });
+  const exec1 = link(true, "one", undefined, undefined, { services: ["tools"] });
+  const exec2 = link(true, "one", undefined, undefined, { services: ["tools"] });
+  for (const op of [homeA, homeB, exec1, exec2]) owner.call("approve", { id: op.id, trustOperator: true });
+  const dev1 = link(false, "one", undefined, undefined, { web: true });
+  const dev2 = link(false, "one", undefined, undefined, { web: true });
+  const dev3 = link(false, "one", undefined, undefined, { web: true });
+  const grant = (host, device, service) => ({ id: opaque(), host: host.id, device: device.id, service,
+    hostAuth: opaque(), deviceAuth: opaque(), hostBox: opaque(96), deviceBox: opaque(96) });
+
+  const tet1 = grant(homeA, dev1, "tet");
+  const tet2 = grant(homeA, dev2, "tet");
+  const tools1 = grant(exec1, homeA, "tools");
+  const tools2 = grant(exec2, homeA, "tools");
+  owner.call("approve", { id: dev1.id, routes: [tet1] });
+  owner.call("approve", { id: dev2.id, routes: [tet2] });
+  owner.call("grant", tools1);
+  owner.call("grant", tools2);
+
+  assert.throws(() => owner.call("grant", grant(homeB, dev1, "tet")), { status: 409 });
+  assert.throws(() => owner.call("grant", grant(exec1, homeB, "tools")), { status: 409 });
+  assert.throws(() => owner.call("approve", { id: dev3.id, routes: [grant(homeB, dev3, "tet")] }), { status: 409 });
+
+  owner.call("revoke", { id: tet1.id });
+  owner.call("revoke", { id: tet2.id });
+  owner.call("revoke", { id: tools1.id });
+  assert.throws(() => owner.call("grant", grant(homeB, dev1, "tet")), { status: 409 });
+  assert.throws(() => owner.call("grant", grant(exec1, homeB, "tools")), { status: 409 });
+
+  owner.call("revoke", { id: tools2.id });
+  owner.call("grant", grant(homeB, dev1, "tet"));
+  owner.call("grant", grant(exec1, homeB, "tools"));
+  assert.throws(() => owner.call("grant", grant(homeA, dev2, "tet")), { status: 409 });
 });
 
 test("the picker lists only explicitly published hosts approved on this account until removal", t => {

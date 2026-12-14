@@ -46,7 +46,9 @@ The clients authenticate to `/v1/relay` with separate credentials and use a shar
 
 With the integrated web client, open `/`, sign in, compare the device phrase on a trusted computer and approve access to each host. Each browser profile stores its own device key. The server never serves a raw host endpoint.
 
-Grant Tet on the same operator or grant the standalone home and its original Seszat host to the same web browser from the same manager. For separate operators the relay checks that both attest to the same environment and person using a browser-specific digest held in memory. The home handles messages to Tet. The transcript comes from the browser’s own host session. Losing the host connection also disconnects Tet. Revoking only Tet leaves the host’s existing conversations accessible.
+One account can use one active Tet home with multiple browsers and work hosts. A Tet grant covers the contact, including its own messages and attachments. Grant each browser access to a work host separately to open threads there. Removing one grant leaves the other active. Before switching homes, explicitly disconnect all Tet and tools grants for the old home.
+
+For a new account without the desktop app, run `nostreka-ai connect manage --origin https://connect.example.org` in a private owner terminal outside the work host account. Follow the [terminal setup instructions](https://github.com/nostreka/nostreka/blob/main/connect/OWNER.md#start-without-the-desktop-app). The operator and the browser remain separate from this manager.
 
 For a fresh deployment at another origin, use a separate data directory and browser profile. Sign in, trust the first computer, then pair the operators and web browser with that instance. The old device approvals and encrypted data stay on the original instance.
 

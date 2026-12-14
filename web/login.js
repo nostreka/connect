@@ -2,9 +2,10 @@
 "use strict";
 
 const get = id => document.getElementById(id);
-const slot = "connect-request";
 const pairing = location.pathname === "/sign-in";
 const portal = location.pathname === "/login";
+const manage = pairing && new URLSearchParams(location.search).has("manage");
+const slot = manage ? "connect-manager-request" : "connect-request";
 const id = pairing && (location.hash ? location.hash.slice(1) : sessionStorage.getItem(slot));
 
 // Persist only the public-key fingerprint across Clerk's redirect. The device
@@ -23,11 +24,13 @@ if (pairing && !/^[\w-]{43}$/.test(id ?? "")) {
   get("cancel").hidden = false;
 } else {
   if (pairing) {
+    sessionStorage.removeItem(manage ? "connect-request" : "connect-manager-request");
     sessionStorage.setItem(slot, id);
     get("cancel").hidden = false;
     get("cancel").onclick = () => sessionStorage.removeItem(slot);
   } else {
     sessionStorage.removeItem(slot);
+    sessionStorage.removeItem("connect-manager-request");
   }
   signIn().catch(() => {
     show("Sign-in is unavailable", "Reload this page to try again. Your tabs and host access haven’t changed.");
@@ -75,7 +78,7 @@ async function signIn() {
     colorNeutral: dark ? "#ffffff" : "#171c24",
     borderRadius: "0.68rem", fontFamily: "system-ui, sans-serif",
   } };
-  const returnTo = location.origin + location.pathname;
+  const returnTo = location.origin + location.pathname + (manage ? "?manage" : "");
   await clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor }, appearance,
     signInForceRedirectUrl: returnTo, signUpForceRedirectUrl: returnTo,
     afterSignOutUrl: location.origin + "/", telemetry: { disabled: true } });
@@ -130,8 +133,17 @@ async function signIn() {
   }
   if (!pairing) return listHosts(session);
 
-  show("Finish signing in", "Continue only if you started this request in Connected computers.");
   const button = get("continue");
+  if (manage) {
+    if (!enabled) return show("Portal unavailable", "Use a Connect server with the web portal enabled.");
+    const { phrase } = await import("/NostrekaConnect.sys.mjs");
+    show("Trust your private terminal?",
+      "Only continue if you ran connect manage yourself. The terminal will manage access to this new account. Check all four words and five digits against your terminal.");
+    button.before(Object.assign(document.createElement("p"), { textContent: phrase(id) }));
+    button.textContent = "The words and digits match";
+  } else {
+    show("Finish signing in", "Continue only if you started this request in Connected computers or your own terminal.");
+  }
   button.hidden = false;
   button.addEventListener("click", async () => {
     button.disabled = true;
@@ -140,11 +152,16 @@ async function signIn() {
     try {
       const response = await post(session, "identify", { id });
       if ([410, 409].includes(response.status)) {
-        show("Start a new request", "This request has expired or was already used. Open Connected computers to try again.");
+        show("Start a new request", manage ? "Run connect manage in your private terminal and open the new link." :
+          "This request has expired or was already used. Open Connected computers to try again.");
       } else if (response.status === 403 && restricted) {
         show("Access restricted", "Sign out and use the account invited to this server.");
       } else if (response.status === 204) {
-        show("You’re signed in", "Return to Connected computers in Nostreka to finish pairing. You can close this tab.");
+        if (manage) {
+          sessionStorage.removeItem(slot);
+          return location.replace("/login");
+        }
+        show("You’re signed in", "Return to Connected computers or your terminal to finish pairing. You can close this tab.");
       } else {
         throw new Error();
       }

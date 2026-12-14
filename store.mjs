@@ -222,6 +222,12 @@ export function openStore(path, allowedAccount) {
     if (r.service === "tools") {
       requireThat(client.operator && client.approvedBy === d.id && JSON.parse(client.services).includes("tet"), 403);
     } else requireThat(!client.operator, 403);
+    const home = r.service === "tet" ? r.host : r.service === "tools" ? r.device : null;
+    if (home) {
+      requireThat(!statement(`SELECT 1 FROM routes r JOIN devices h ON h.id=r.host
+        WHERE h.account=? AND r.pending=0 AND ((r.service='tet' AND r.host!=?) OR (r.service='tools' AND r.device!=?))`)
+        .get(d.account, home, home), 409);
+    }
     requireThat(statement(`INSERT OR IGNORE INTO routes(id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox)
       VALUES (?,?,?,?,?,?,?,?,?)`).run(r.id, r.host, r.device, r.service, d.id, r.hostAuth, r.deviceAuth,
         r.hostBox, r.deviceBox).changes, 409);
