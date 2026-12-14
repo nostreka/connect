@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
 import { createECDH, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { createServer, request } from "node:http";
 import test from "node:test";
 import { generateKeyPair, SignJWT } from "jose";
+import WebSocket from "ws";
 import { clerkVerifier } from "./clerk.mjs";
+import { relay } from "./relay.mjs";
+import { createConnect } from "./server.mjs";
 import { digest, openStore } from "./store.mjs";
 
 test("a session for another origin or an impersonated user cannot bind a device", async () => {
@@ -27,6 +32,38 @@ test("a session for another origin or an impersonated user cannot bind a device"
 });
 
 const opaque = (size = 32) => randomBytes(size).toString("base64url");
+
+// A valid session for a different account must not claim the first computer on a restricted server.
+test("only the configured account can enroll and open services", async t => {
+  const origin = "http://127.0.0.1";
+  const publishableKey = "pk_test_" + Buffer.from("issuer.example.org$").toString("base64url");
+  const options = { path: ":memory:", origin, publishableKey, allowedAccount: digest("member") };
+  for (const allowedAccount of ["", "invalid"]) {
+    assert.throws(() => createConnect({ ...options, allowedAccount }), /CONNECT_ALLOWED_ACCOUNT_ID/);
+  }
+  const server = createConnect(options, digest);
+  t.after(() => server.close());
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  async function post(action, key, data) {
+    const req = request(origin, { port: server.address().port, method: "POST", path: "/v1/" + action,
+      headers: { Host: "127.0.0.1", Origin: origin, Authorization: "Bearer " + key, "Content-Type": "application/json" } });
+    req.end(JSON.stringify(data));
+    const [response] = await once(req, "response");
+    response.resume();
+    return response.statusCode;
+  }
+  const publicKey = createECDH("prime256v1").generateKeys("base64url");
+  const token = opaque(), id = digest(publicKey);
+  assert.equal(await post("link", token, { name: "Laptop", publicKey }), 201);
+  for (const action of ["identify", "check", "hosts", "open"]) {
+    assert.equal(await post(action, "other", action === "hosts" ? {} : { id }), 403);
+  }
+  assert.equal(await post("start", token, {}), 403);
+  assert.equal(await post("identify", "member", { id }), 204);
+  assert.equal(await post("start", token, {}), 204);
+});
+
 function directory(t) {
   const store = openStore(":memory:");
   t.after(() => store.close());
@@ -70,6 +107,57 @@ test("relay access is per service and stops before the host acknowledges revocat
     host.call("retire", { id: route.id });
   }
   assert.deepEqual(host.call("status").routes, []);
+});
+
+// A home cannot borrow another browser's host session or keep using one after it ends.
+test("a separate web home needs the same live host identity and browser", { timeout: 5000 }, async t => {
+  const { store, link } = directory(t);
+  const manager = link();
+  manager.call("start");
+  const server = createServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = "127.0.0.1:" + server.address().port;
+  const tunnel = relay(server, "http://" + address, store.authorize);
+  t.after(() => server.close());
+  const browser = () => link(false, "one", undefined, undefined, { web: true });
+  const web = browser(), other = browser();
+  const tag = opaque();
+  async function pair(service, device, identity) {
+    const host = link(true, "one", undefined, undefined, { services: [service] });
+    manager.call("approve", { id: host.id, trustOperator: true });
+    const id = opaque(), a = opaque(), b = opaque();
+    const grant = { id, host: host.id, device: device.id, service, hostBox: opaque(96), deviceBox: opaque(96),
+      hostAuth: digest(a), deviceAuth: digest(b) };
+    if (manager.call("status").devices.find(d => d.id === device.id).pending) {
+      manager.call("approve", { id: device.id, routes: [grant] });
+    } else manager.call("grant", grant);
+    function socket(token) {
+      const ws = new WebSocket("ws://" + address + "/v1/relay");
+      t.after(() => ws.terminate());
+      ws.on("open", () => ws.send(JSON.stringify({ id, token, nonce: opaque(), bindHost: true })));
+      return ws;
+    }
+    const operator = socket(a), client = socket(b);
+    const [[aHello], [bHello]] = await Promise.all([once(operator, "message"), once(client, "message")]);
+    assert.match(aHello.toString(), /^bind:/);
+    assert.doesNotMatch(bHello.toString(), /^bind:/);
+    const closed = once(operator, "close").then(([code]) => code);
+    operator.send(service + ":" + identity);
+    const bound = await Promise.race([closed, once(operator, "message").then(([data]) => data.toString())]);
+    return { id, bound, closed };
+  }
+  const host = await pair("host", web, tag);
+  assert.equal(host.bound, host.id);
+  assert.equal((await pair("tet", other, tag)).bound, 4000);
+  assert.equal((await pair("tet", web, opaque())).bound, 4000);
+  const home = await pair("tet", web, tag);
+  assert.equal(home.bound, host.id);
+  manager.call("revoke", { id: host.id });
+  tunnel.invalidate();
+  assert.equal(await host.closed, 4003);
+  assert.equal(await home.closed, 4000);
+  assert.equal((await pair("tet", web, tag)).bound, 4000);
 });
 
 test("the picker lists only explicitly published hosts approved on this account until removal", t => {

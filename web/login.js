@@ -53,7 +53,7 @@ function load(url, publishableKey) {
 }
 
 async function signIn() {
-  const { issuer, publishableKey, portal: enabled } = await (await fetch("/config", { redirect: "error" })).json();
+  const { issuer, publishableKey, portal: enabled, restricted } = await (await fetch("/config", { redirect: "error" })).json();
   if (portal && !enabled) return location.replace("/");
   await Promise.all([
     load(issuer + "/npm/@clerk/ui@1.47.5/dist/ui.browser.js"),
@@ -90,7 +90,7 @@ async function signIn() {
     else if (portal) show("Open Nostreka AI", "Sign in to continue your conversations.");
     else show("Open a host", "Sign in to see your approved hosts on the private network.");
     clerk.mountSignIn(get("auth"), { routing: "virtual", forceRedirectUrl: returnTo,
-      signUpForceRedirectUrl: returnTo, withSignUp: true });
+      signUpForceRedirectUrl: returnTo, withSignUp: !restricted });
     return;
   }
   const session = clerk.session;
@@ -141,6 +141,8 @@ async function signIn() {
       const response = await post(session, "identify", { id });
       if ([410, 409].includes(response.status)) {
         show("Start a new request", "This request has expired or was already used. Open Connected computers to try again.");
+      } else if (response.status === 403 && restricted) {
+        show("Access restricted", "Sign out and use the account invited to this server.");
       } else if (response.status === 204) {
         show("You’re signed in", "Return to Connected computers in Nostreka to finish pairing. You can close this tab.");
       } else {

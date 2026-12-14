@@ -43,7 +43,7 @@ function deviceId(publicKey) {
 
 // A null expiry means a trusted device. Binding a Clerk subject to a request
 // never clears its expiry. Only the first computer or an approver can do that.
-export function openStore(path) {
+export function openStore(path, allowedAccount) {
   const db = new DatabaseSync(path);
   const tickets = new Map();
   db.exec(`
@@ -186,13 +186,18 @@ export function openStore(path) {
   function device(auth, now = Date.now()) {
     const d = statement("SELECT * FROM devices WHERE auth = ?").get(auth);
     requireThat(d && (d.expires === null || d.expires > now), 401);
+    requireThat(!d.account || allowedAccount === undefined || d.account === allowedAccount, 403);
     return d;
   }
 
-  function authorize(id, hash, withTet) {
+  function authorize(id, hash, withTet, webHost) {
+    if (webHost && !statement(`SELECT 1 FROM routes t JOIN routes h ON h.device=t.device AND h.issuer=t.issuer
+      JOIN devices d ON d.id=t.device WHERE t.id=? AND t.service='tet' AND h.id=? AND h.service='host'
+      AND h.pending=0 AND d.web=1 AND d.expires IS NULL`).get(id, webHost)) return;
     if (withTet && !statement(`SELECT 1 FROM routes h JOIN routes t ON h.host=t.host AND h.device=t.device
       WHERE h.id=? AND h.service='host' AND t.id=? AND t.service='tet' AND t.pending=0`).get(id, withTet)) return;
-    const row = statement("SELECT hostAuth,deviceAuth FROM routes WHERE id=? AND pending=0").get(id);
+    const row = statement(`SELECT r.hostAuth,r.deviceAuth FROM routes r JOIN devices h ON h.id=r.host
+      WHERE r.id=? AND r.pending=0 AND (? IS NULL OR h.account=?)`).get(id, allowedAccount ?? null, allowedAccount ?? null);
     if (!hash) return !!row;
     if (row?.hostAuth === hash) return "host";
     if (row?.deviceAuth === hash) return "device";

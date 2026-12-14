@@ -21,7 +21,7 @@ The service listens on IPv4 loopback by default. A liveness probe can request `G
 - `CONNECT_ORIGIN` defaults to `http://127.0.0.1` with that port. Set it to the exact browser-facing origin, without a trailing slash. Only loopback can use HTTP.
 - `CONNECT_DATA_DIR` defaults to `data` under the working directory. Use a private, persistent directory on local storage. Run a single process per database.
 - `CLERK_AUDIENCE` adds an audience check when your Clerk session tokens include one. Connect always verifies the signature, issuer, authorized party, session, subject and lifetime.
-
+- `CONNECT_ALLOWED_ACCOUNT_ID` restricts the whole instance to one existing Clerk account. Use the unpadded base64url SHA-256 digest of the exact issuer, a NUL byte and the subject in UTF-8. An empty or malformed value prevents startup. Omitting it allows any valid account from the configured issuer, so require this variable in your deployment for a restricted instance.
 - `CONNECT_STUN` is an optional STUN server you operate or trust, for example `stun:stun.example.org:3478`. Without it, peers can still try reachable local addresses and use the encrypted relay.
 - `CONNECT_AI_DIR` is optional. Point it at a compatible, extracted [Nostreka AI](https://github.com/nostreka/nostreka) package containing the web assets, transport and Connect client. The portal serves only its allowlisted assets. Clerk runs in a separate login document on the same origin. Treat all scripts on this origin as trusted.
 
@@ -44,7 +44,11 @@ A manager grants one device access to a specific host, Tet home or host’s tool
 
 The clients authenticate to `/v1/relay` with separate credentials and use a shared grant secret to establish fresh, directional AES-GCM keys. Encrypted signaling negotiates an ordered WebRTC data channel. The encrypted WebSocket path carries data when direct communication fails. The relay stays connected for acknowledgements and revocation. A reconnect establishes a fresh session and never resubmits work. The peers can learn one another’s network addresses. Connect sees the device and service relationship, timing and traffic volume.
 
-With the integrated web client, open `/`, sign in, compare the device phrase on a trusted computer and approve access to the host. Grant Tet on the same host to open its home. Each browser profile stores its own device key. The server never serves a raw host endpoint.
+With the integrated web client, open `/`, sign in, compare the device phrase on a trusted computer and approve access to each host. Each browser profile stores its own device key. The server never serves a raw host endpoint.
+
+Grant Tet on the same operator or grant the standalone home and its original Seszat host to the same web browser from the same manager. For separate operators the relay checks that both attest to the same environment and person using a browser-specific digest held in memory. The home handles messages to Tet. The transcript comes from the browser’s own host session. Losing the host connection also disconnects Tet. Revoking only Tet leaves the host’s existing conversations accessible.
+
+For a fresh deployment at another origin, use a separate data directory and browser profile. Sign in, trust the first computer, then pair the operators and web browser with that instance. The old device approvals and encrypted data stay on the original instance.
 
 ## Private host picker
 

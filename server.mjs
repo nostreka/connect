@@ -43,13 +43,14 @@ async function parseBody(req, max) {
   }
 }
 
-export function createConnect({ path, origin, publishableKey, audience, stun, aiDir }, verify) {
+export function createConnect({ path, origin, publishableKey, audience, stun, aiDir, allowedAccount }, verify) {
+  if (allowedAccount !== undefined && !validId(allowedAccount)) throw new Error("Invalid CONNECT_ALLOWED_ACCOUNT_ID.");
   const servePortal = aiDir && portal(aiDir, origin);
   if (stun && !/^stun:[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(stun)) throw new Error("Invalid STUN URL.");
   const issuer = clerkIssuer(publishableKey);
   const host = new URL(webOrigin(origin)).host;
   const checkSession = verify ?? clerkVerifier({ issuer, origin, audience });
-  const store = openStore(path);
+  const store = openStore(path, allowedAccount);
   const waiting = new Map();
 
   function wait(res, d, auth, revision) {
@@ -84,7 +85,8 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
       if (req.method === "GET") {
         const path = req.url.split("?")[0];
         if (servePortal && servePortal(path, res)) return;
-        if (path === "/config") return reply(res, 200, { issuer, publishableKey, ...(servePortal && { portal: true }) });
+        if (path === "/config") return reply(res, 200, { issuer, publishableKey,
+          ...(servePortal && { portal: true }), ...(allowedAccount && { restricted: true }) });
         const asset = assets.get(servePortal && path === "/login" ? "/sign-in" : path);
         requireThat(asset, 404);
         // A no-referrer policy would send Origin: null on the host form POST.
@@ -123,6 +125,7 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
         } catch {
           throw new Rejected(401);
         }
+        requireThat(allowedAccount === undefined || account === allowedAccount, 403);
         if (action === "hosts") return reply(res, 200, { hosts: store.hosts(account) });
         if (action === "open") return reply(res, 200, store.open(account, body.id));
         if (action === "check") {
@@ -172,6 +175,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const server = createConnect({
     origin, publishableKey: process.env.CLERK_PUBLISHABLE_KEY, aiDir: process.env.CONNECT_AI_DIR,
+    allowedAccount: process.env.CONNECT_ALLOWED_ACCOUNT_ID,
     audience: process.env.CLERK_AUDIENCE, stun: process.env.CONNECT_STUN, path: join(dir, "connect.sqlite"),
   });
   server.listen(port, bind, () => console.log("Connect listening on port " + port));

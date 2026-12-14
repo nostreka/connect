@@ -34,6 +34,7 @@ export function relay(server, origin, authorize) {
           if (withTet && side !== "host") return ws.close(4003);
           if (!side) return ws.close(4003);
           ws.withTet = withTet;
+          ws.bindHost = side === "host" && request.bindHost === true;
           clearTimeout(timer);
           if (pairs.get(id)?.[side]) return ws.close(4009);
           pair = pairs.get(id) ?? {};
@@ -43,13 +44,29 @@ export function relay(server, origin, authorize) {
           const other = side === "host" ? "device" : "host";
           if (pair[other]) {
             for (const [source, target] of [[ws, pair[other]], [pair[other], ws]]) {
-              target.send(source.nonce);
+              target.send((target.bindHost ? "bind:" : "") + source.nonce);
             }
           }
           // A burst can carry a large file. Bound sustained relay use per endpoint.
           let credit = 16 * 1024 * 1024, last = Date.now();
           ws.on("message", (bytes, binary) => {
             if (pairs.get(id) !== pair) return;
+            // A standalone home only serves a browser while its matching host
+            // session is live. Only the operators can attest to the identity.
+            if (!binary && ws.bindHost && !ws.webIdentity && !ws.webHost && peerConnected(pair)) {
+              const [role, tag, extra] = bytes.toString().split(":");
+              if (!validId(tag) || extra !== undefined) return end(id, 4003);
+              if (role === "host") {
+                ws.webIdentity = tag;
+                return ws.send(id);
+              }
+              if (role !== "tet") return end(id, 4003);
+              const matches = [...pairs].filter(([key, p]) => p.host?.webIdentity === tag && peerConnected(p) &&
+                authorize(id, null, null, key));
+              if (matches.length !== 1) return end(id, 4000);
+              ws.webHost = matches[0][0];
+              return ws.send(ws.webHost);
+            }
             const now = Date.now();
             credit = Math.min(16 * 1024 * 1024, credit + (now - last) * 4096) - bytes.length - 256;
             last = now;
@@ -61,10 +78,14 @@ export function relay(server, origin, authorize) {
       });
     });
   });
+  function peerConnected(pair) {
+    return pair.host?.readyState === 1 && pair.device?.readyState === 1;
+  }
   function end(id, code) {
     const pair = pairs.get(id);
     pairs.delete(id);
     for (const ws of Object.values(pair ?? {})) ws.close(code);
+    for (const [key, p] of pairs) if (p.host?.webHost === id) end(key, 4000);
   }
   const heartbeat = setInterval(() => {
     for (const ws of sockets.clients) {
