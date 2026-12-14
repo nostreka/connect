@@ -31,14 +31,16 @@ When upgrading, retain the origin, Clerk issuer and persistent database. Back up
 
 ## Run the release image
 
-The Linux amd64 image runs as `node` (UID 1000). Each versioned GitHub release includes `connect.tar.gz`, `connect-linux-amd64.oci.tar.gz`, `image.txt` with the GHCR digest and `SHA256SUMS`. Verify the downloaded files before loading the image. No registry login is needed for the archive.
+The Linux amd64 image runs as `node` (UID 1000). Each versioned GitHub release includes `connect.tar.gz`, `connect-linux-amd64.oci.tar.gz`, `image.txt` with the full GHCR image reference pinned by digest and `SHA256SUMS`.
+
+If you cannot pull from GHCR, download just `connect-linux-amd64.oci.tar.gz` and `SHA256SUMS` from the same [public GitHub release](https://github.com/nostreka/connect/releases). Verify and load the archive locally without a registry login.
 
 ```sh
-sha256sum -c SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
 docker load -i connect-linux-amd64.oci.tar.gz
 ```
 
-Use the loaded version tag or pull the digest from `image.txt`. Supply `CONNECT_ORIGIN` and `CLERK_PUBLISHABLE_KEY` through the environment. Mount a private writable volume at `/data`. On a private container network shared with the HTTPS proxy, run the following command with the actual release tag.
+Use the loaded version tag. If you have registry access, you can instead pull the exact image named in `image.txt`. Supply `CONNECT_ORIGIN` and `CLERK_PUBLISHABLE_KEY` through the environment. Mount a private writable volume at `/data`. On a private container network shared with the HTTPS proxy, run the following command with the actual release tag.
 
 ```sh
 docker run --name connect --network proxy --read-only \

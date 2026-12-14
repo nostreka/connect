@@ -51,7 +51,10 @@ jobs:
           docker tag connect:test "$image"
           docker image save "$image" | gzip -n > connect-linux-amd64.oci.tar.gz
           tar -xOzf connect-linux-amd64.oci.tar.gz oci-layout | jq -e '.imageLayoutVersion == "1.0.0"'
-          tar -xOzf connect-linux-amd64.oci.tar.gz index.json | jq -e '.manifests | length > 0'
+          digest=$(tar -xOzf connect-linux-amd64.oci.tar.gz index.json |
+            jq -er '.manifests | select(length == 1) | .[0].digest')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "OCI_DIGEST=$digest" >> "$GITHUB_ENV"
       - name: Publish the versioned image and source
         env:
           GH_TOKEN: ${{ github.token }}
@@ -59,7 +62,9 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$image"
-          docker image inspect "$image" --format '{{index .RepoDigests 0}}' > image.txt
+          docker buildx imagetools inspect "$image" --raw > manifest.json
+          echo "${OCI_DIGEST#sha256:}  manifest.json" | sha256sum -c -
+          echo "${image%:*}@$OCI_DIGEST" > image.txt
           sha256sum connect.tar.gz connect-linux-amd64.oci.tar.gz image.txt > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
             connect.tar.gz connect-linux-amd64.oci.tar.gz SHA256SUMS image.txt

@@ -135,7 +135,9 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
         requireThat(allowedAccount === undefined || account === allowedAccount, 403);
         if (browser) {
           requireThat(validId(identity.session) && Number.isSafeInteger(identity.expires) && identity.expires > Date.now(), 401);
-          requireThat(action === "logout" ? fields === 0 : fields === 1 && typeof body.publicKey === "string");
+          const resume = action === "web" && fields === 2;
+          if (resume) requireThat(body.session === identity.session, 403);
+          requireThat(action === "logout" ? fields === 0 : fields === (resume ? 2 : 1) && typeof body.publicKey === "string");
           if (action === "web" || action === "renew") {
             return reply(res, 200, { ...web.open(identity, body.publicKey, action === "renew"), stun });
           }

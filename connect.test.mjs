@@ -322,6 +322,11 @@ test("web sessions require an active service grant and end on removal, expiry or
   assert.throws(() => web.open({ ...identity, session: opaque() }, tab), { status: 403 });
   const other = { ...identity, session: opaque() };
   const [independent] = web.open(other, key()).routes;
+  // A reopened tab needs fresh routes but must recognize the same underlying grant.
+  assert.notEqual(independent.id, a.id);
+  assert.equal(independent.grant, digest(read.id));
+  assert.equal(independent.grant, a.grant);
+  assert.notEqual(independent.grant, b.grant);
   web.logout(other);
   assert.equal(web.authorize(independent.id, digest(independent.token)), undefined);
   assert.throws(() => web.open(other, key()), { status: 401 });

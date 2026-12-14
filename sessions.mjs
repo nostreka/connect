@@ -53,8 +53,8 @@ export function webSessions(store) {
       tab.routes.set(route.id, route);
       routes.set(route.id, route);
     }
-    return { account, session, expires, routes: [...tab.routes.values()].map(({ id, host, service, peer, deviceToken }) =>
-      ({ id, host, device: tab.id, service, publicKey: peer, token: deviceToken })) };
+    return { account, session, expires, routes: [...tab.routes.values()].map(({ id, host, service, source, peer, deviceToken }) =>
+      ({ id, host, device: tab.id, service, grant: digest(source), publicKey: peer, token: deviceToken })) };
   }
 
   function release({ account, session }, publicKey) {
