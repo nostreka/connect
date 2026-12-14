@@ -1,0 +1,65 @@
+name: Connect
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: for file in *.mjs web/*.js; do node --check "$file"; done
+      - run: docker build --tag connect:test .
+      - name: Smoke test the standalone image
+        run: bash .github/smoke.sh connect:test
+
+  release:
+    needs: check
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the release source
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          git merge-base --is-ancestor HEAD origin/main
+          git archive --format=tar.gz --prefix=connect/ --output=connect.tar.gz HEAD
+          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag connect:test .
+      - name: Smoke test the release image
+        run: bash .github/smoke.sh connect:test
+      - name: Archive the tested image for offline use
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
+          docker tag connect:test "$image"
+          docker image save "$image" | gzip -n > connect-linux-amd64.oci.tar.gz
+          tar -xOzf connect-linux-amd64.oci.tar.gz oci-layout | jq -e '.imageLayoutVersion == "1.0.0"'
+          tar -xOzf connect-linux-amd64.oci.tar.gz index.json | jq -e '.manifests | length > 0'
+      - name: Publish the versioned image and source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+          docker image inspect "$image" --format '{{index .RepoDigests 0}}' > image.txt
+          sha256sum connect.tar.gz connect-linux-amd64.oci.tar.gz image.txt > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            connect.tar.gz connect-linux-amd64.oci.tar.gz SHA256SUMS image.txt

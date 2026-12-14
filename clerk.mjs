@@ -24,12 +24,12 @@ export function clerkIssuer(publishableKey) {
   return webOrigin("https://" + domain.slice(0, -1));
 }
 
-// Clerk identifies the account at sign-in only. A Connect device key, a sidebar
+// Clerk identifies the account at sign-in and on portal refresh. A Connect device key, a sidebar
 // key and a particular host's grant each have a separate lifetime.
 export function clerkVerifier({ issuer, origin, audience }, keys = createRemoteJWKSet(
   new URL("/.well-known/jwks.json", issuer), { timeoutDuration: 5000 }
 )) {
-  return async function verify(jwt) {
+  return async function verify(jwt, web = false) {
     const { payload } = await jwtVerify(jwt, keys, {
       issuer, algorithms: ["RS256"], ...(audience ? { audience } : {}),
       requiredClaims: ["sub", "sid", "exp", "iat", "nbf", "azp"],
@@ -40,6 +40,9 @@ export function clerkVerifier({ issuer, origin, audience }, keys = createRemoteJ
         payload.act != null || payload.exp <= payload.iat) {
       throw new Error("Invalid Clerk session.");
     }
-    return createHash("sha256").update(issuer + "\0" + payload.sub).digest("base64url");
+    const account = createHash("sha256").update(issuer + "\0" + payload.sub).digest("base64url");
+    if (!web) return account;
+    const session = createHash("sha256").update(account + "\0" + payload.sid).digest("base64url");
+    return { account, session, expires: Math.min(payload.exp, payload.iat + 300) * 1000 };
   };
 }

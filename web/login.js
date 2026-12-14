@@ -4,6 +4,8 @@
 const get = id => document.getElementById(id);
 const pairing = location.pathname === "/sign-in";
 const portal = location.pathname === "/login";
+const refresh = location.pathname === "/session";
+const access = location.pathname === "/web-access";
 const manage = pairing && new URLSearchParams(location.search).has("manage");
 const slot = manage ? "connect-manager-request" : "connect-request";
 const id = pairing && (location.hash ? location.hash.slice(1) : sessionStorage.getItem(slot));
@@ -28,11 +30,12 @@ if (pairing && !/^[\w-]{43}$/.test(id ?? "")) {
     sessionStorage.setItem(slot, id);
     get("cancel").hidden = false;
     get("cancel").onclick = () => sessionStorage.removeItem(slot);
-  } else {
+  } else if (!refresh) {
     sessionStorage.removeItem(slot);
     sessionStorage.removeItem("connect-manager-request");
   }
   signIn().catch(() => {
+    if (refresh) return window.frameElement?.dispatchEvent(new Event("connect-ended"));
     show("Sign-in is unavailable", "Reload this page to try again. Your tabs and host access haven’t changed.");
   });
 }
@@ -82,6 +85,23 @@ async function signIn() {
   await clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor }, appearance,
     signInForceRedirectUrl: returnTo, signUpForceRedirectUrl: returnTo,
     afterSignOutUrl: location.origin + "/", telemetry: { disabled: true } });
+  if (refresh) {
+    const frame = window.frameElement;
+    if (!frame) return location.replace("/login");
+    const session = clerk.session;
+    const end = () => frame.dispatchEvent(new Event("connect-ended"));
+    if (!session) return end();
+    clerk.addListener(({ session: active }) => { if (active?.id !== session.id) end(); });
+    async function getToken() {
+      const token = await session.getToken({ skipCache: true });
+      if (!token || clerk.session?.id !== session.id) {
+        end();
+        throw new Error("Session ended.");
+      }
+      return token;
+    }
+    return frame.dispatchEvent(new CustomEvent("connect-ready", { detail: getToken }));
+  }
   get("footnote").hidden = !pairing;
   const signOutRequested = portal && sessionStorage.getItem("connect-sign-out");
   if (portal) sessionStorage.removeItem("connect-sign-out");
@@ -90,6 +110,7 @@ async function signIn() {
       if (session?.status === "active") location.replace(returnTo);
     });
     if (pairing) get("message").hidden = true;
+    else if (access) show("Set up web access", "Sign in to request access for this account.");
     else if (portal) show("Open Nostreka AI", "Sign in to continue your conversations.");
     else show("Open a host", "Sign in to see your approved hosts on the private network.");
     clerk.mountSignIn(get("auth"), { routing: "virtual", forceRedirectUrl: returnTo,
@@ -116,6 +137,7 @@ async function signIn() {
         tabs.postMessage("sign-out");
         tabs.close();
       }
+      if (enabled) await post(session, "logout", {}).catch(() => {});
       await clerk.signOut();
     } catch {
       show("Couldn’t sign out", "Check your connection and try again.");
@@ -124,12 +146,36 @@ async function signIn() {
   };
   if (portal) {
     if (signOutRequested) return signOut.onclick();
-    // The destination consumes this once and verifies the device binding on
+    // The destination consumes this once and verifies the account session on
     // the server. No Clerk code runs in the conversation document.
     const token = await session.getToken({ skipCache: true });
     if (!token || clerk.session?.id !== session.id || signOut.disabled) throw new Error();
     sessionStorage.setItem("connect-session", token);
     return location.replace("/");
+  }
+  if (access) {
+    show("Enable web access for this account?",
+      "Any browser signed in to this account will be able to use the services your manager approves. Only continue during setup.");
+    const button = get("continue");
+    button.textContent = "Request web access";
+    button.hidden = false;
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        const { Connect } = await import("/NostrekaConnect.sys.mjs");
+        const request = await Connect.begin(location.origin, "Web access", undefined, { web: true });
+        const response = await post(session, "identify", { id: request.id });
+        if (!response.ok || clerk.session?.id !== session.id) throw new Error();
+        show("Approve Web access in Devices or your manager terminal",
+          "Compare these words and digits. Select only the services you want to share with signed-in browsers.");
+        button.before(Object.assign(document.createElement("p"), { textContent: request.signIn.phrase }));
+        button.textContent = "Open Nostreka AI";
+        button.onclick = () => location.replace("/login");
+      } catch {
+        show("Couldn’t request access", "Check your account and try again.");
+      } finally { button.disabled = false; }
+    };
+    return;
   }
   if (!pairing) return listHosts(session);
 
@@ -161,7 +207,7 @@ async function signIn() {
           sessionStorage.removeItem(slot);
           return location.replace("/login");
         }
-        show("You’re signed in", "Return to Connected computers or your terminal to finish pairing. You can close this tab.");
+        show("Approve the request", "Open Connected computers → Devices or your manager terminal. Compare the words and digits, approve the request, then return to the computer you are pairing.");
       } else {
         throw new Error();
       }

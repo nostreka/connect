@@ -30,7 +30,7 @@ function validHostOrigin(value) {
   return validWebOrigin(value) && !value.startsWith("http://[") && !value.startsWith("https://[::ffff:");
 }
 
-function deviceId(publicKey) {
+export function deviceId(publicKey) {
   requireThat(encoded(publicKey, 87, 87));
   try {
     const key = Buffer.from(publicKey, "base64url");
@@ -190,7 +190,21 @@ export function openStore(path, allowedAccount) {
     return d;
   }
 
-  function authorize(id, hash, withTet, webHost) {
+  function webGrants(account) {
+    return statement(`
+      SELECT r.id AS source, r.host, r.service, h.publicKey FROM routes r
+      JOIN devices h ON h.id=r.host JOIN devices d ON d.id=r.device
+      JOIN devices m ON m.id=r.issuer
+      WHERE h.account=? AND d.account=h.account AND m.account=h.account
+        AND h.operator=1 AND h.approvedBy=m.id AND m.manager=1 AND d.web=1
+        AND h.expires IS NULL AND d.expires IS NULL AND m.expires IS NULL
+        AND r.pending=0 AND r.service IN ('host','tet') ORDER BY r.rowid
+    `).all(account);
+  }
+
+  function authorize(id, hash, withTet, webHost, nativeOnly = false) {
+    if (nativeOnly && statement(`SELECT 1 FROM routes r JOIN devices d ON d.id=r.device
+      WHERE r.id=? AND d.web=1`).get(id)) return;
     if (webHost && !statement(`SELECT 1 FROM routes t JOIN routes h ON h.device=t.device AND h.issuer=t.issuer
       JOIN devices d ON d.id=t.device WHERE t.id=? AND t.service='tet' AND h.id=? AND h.service='host'
       AND h.pending=0 AND d.web=1 AND d.expires IS NULL`).get(id, webHost)) return;
@@ -463,5 +477,5 @@ export function openStore(path, allowedAccount) {
       WHERE id=? AND revision=?`).run(box, d.account, revision).changes, 409);
   }
 
-  return { link, identify, checkWeb, hosts, open, device, dispatch, authorize, close: () => db.close() };
+  return { link, identify, checkWeb, webGrants, hosts, open, device, dispatch, authorize, close: () => db.close() };
 }

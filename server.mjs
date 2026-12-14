@@ -5,6 +5,7 @@ import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { clerkIssuer, clerkVerifier, webOrigin } from "./clerk.mjs";
 import { digest, openStore, Rejected, requireThat, validId, snapshotLimit } from "./store.mjs";
+import { webSessions } from "./sessions.mjs";
 import { relay } from "./relay.mjs";
 import { portal } from "./portal.mjs";
 
@@ -51,6 +52,7 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
   const host = new URL(webOrigin(origin)).host;
   const checkSession = verify ?? clerkVerifier({ issuer, origin, audience });
   const store = openStore(path, allowedAccount);
+  const web = servePortal && webSessions(store);
   const waiting = new Map();
 
   function wait(res, d, auth, revision) {
@@ -87,13 +89,15 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
         if (servePortal && servePortal(path, res)) return;
         if (path === "/config") return reply(res, 200, { issuer, publishableKey,
           ...(servePortal && { portal: true }), ...(allowedAccount && { restricted: true }) });
-        const asset = assets.get(servePortal && path === "/login" ? "/sign-in" : path);
+        const refresh = servePortal && path === "/session";
+        const asset = assets.get(refresh || (servePortal && ["/login", "/web-access"].includes(path)) ? "/sign-in" : path);
         requireThat(asset, 404);
         // A no-referrer policy would send Origin: null on the host form POST.
         if (asset.type.startsWith("text/html")) res.setHeader("Referrer-Policy", "strict-origin");
         const hostForms = path === "/" ? " https://*:*/connect http://localhost:*/connect http://127.0.0.1:*/connect" : "";
+        if (refresh) res.setHeader("X-Frame-Options", "SAMEORIGIN");
         res.setHeader("Content-Security-Policy", [
-          "default-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
+          "default-src 'none'", "base-uri 'none'", refresh ? "frame-ancestors 'self'" : "frame-ancestors 'none'",
           "script-src 'self' " + issuer + " https://challenges.cloudflare.com https://cdn.protect.clerk.com",
           "connect-src 'self' " + issuer + " https://*.protect.clerk.com:*", "font-src 'self' data:",
           "img-src 'self' data: https://img.clerk.com " + issuer,
@@ -108,7 +112,8 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
       requireThat(req.method === "POST" && /^\/v1\/[a-z]+$/.test(req.url), 404);
       const action = req.url.slice(4);
       const token = /^Bearer ([\w.=-]+)$/.exec(req.headers.authorization)?.[1];
-      const sessionAction = ["identify", "hosts", "open", "check"].includes(action);
+      const browser = web && ["web", "renew", "logout", "leave"].includes(action);
+      const sessionAction = browser || ["identify", "hosts", "open", "check"].includes(action);
       requireThat(token && (sessionAction || validId(token)), 401);
       const large = ["start", "write", "remove", "approve", "recovery", "recover"].includes(action);
       // Reject unauthenticated uploads before allocating a snapshot-sized buffer.
@@ -117,18 +122,32 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
       if (sessionAction) {
         requireThat(req.headers.origin === origin, 403);
         const fields = Object.keys(body).length;
-        requireThat(action === "hosts" ? fields === 0 : validId(body.id));
+        if (!browser) requireThat(action === "hosts" ? fields === 0 : validId(body.id));
         if (action === "open") requireThat(fields === 1);
-        let account;
+        let identity;
         try {
-          account = await checkSession(token);
+          identity = await checkSession(token, !!browser);
         } catch {
           throw new Rejected(401);
         }
+        const account = browser ? identity.account : identity;
+        requireThat(validId(account), 401);
         requireThat(allowedAccount === undefined || account === allowedAccount, 403);
+        if (browser) {
+          requireThat(validId(identity.session) && Number.isSafeInteger(identity.expires) && identity.expires > Date.now(), 401);
+          requireThat(action === "logout" ? fields === 0 : fields === 1 && typeof body.publicKey === "string");
+          if (action === "web" || action === "renew") {
+            return reply(res, 200, { ...web.open(identity, body.publicKey, action === "renew"), stun });
+          }
+          if (action === "logout") web.logout(identity);
+          else web.release(identity, body.publicKey);
+          tunnel.invalidate();
+          return reply(res, 204);
+        }
         if (action === "hosts") return reply(res, 200, { hosts: store.hosts(account) });
         if (action === "open") return reply(res, 200, store.open(account, body.id));
         if (action === "check") {
+          if (web) throw new Rejected(410);
           store.checkWeb(body.id, account);
           return reply(res, 204);
         }
@@ -139,9 +158,12 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
       const now = Date.now();
       if (action === "link") return reply(res, 201, store.link(auth, body, now));
       const d = store.device(auth, now);
+      // Older portals must clear the view instead of reconnecting with a persistent device bearer.
+      if (web && d.web && !d.expires) throw new Rejected(401);
       const result = store.dispatch(d, action, body, now);
       if (action === "status" && result.routes) {
         result.stun = stun;
+        if (web && d.operator) result.webSessions = web.forOperator(d.id, d.account, result.routes);
         for (const device of result.devices) {
           if (device.operator) device.online = result.routes.some(r => r.host === device.id && tunnel.online(r.id));
         }
@@ -158,7 +180,11 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
       reply(res, error instanceof Rejected ? error.status : 500);
     }
   });
-  const tunnel = relay(server, origin, store.authorize);
+  const tunnel = relay(server, origin, web?.authorize ?? store.authorize);
+  if (web) {
+    const timer = setInterval(() => { if (web.sweep()) tunnel.invalidate(); }, 500).unref();
+    server.once("close", () => clearInterval(timer));
+  }
   server.once("close", () => store.close());
   return server;
 }

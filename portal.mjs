@@ -21,6 +21,9 @@ export function portal(dir, origin) {
   const page = readFileSync(join(dir, "web/page/index.html"), "utf8")
     .replace("</head>", '<meta name="portal" content="connect"></head>')
     .replace("Opening the host…", "Opening Nostreka AI…");
+  if (!page.includes('<meta name="connect-api" content="2">')) {
+    throw new Error("CONNECT_AI_DIR needs a Nostreka AI web package with Connect API 2.");
+  }
   files.set("/", { type: "text/html", bytes: Buffer.from(page) });
 
   const policy = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; " +

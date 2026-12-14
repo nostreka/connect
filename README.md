@@ -27,7 +27,34 @@ The service listens on IPv4 loopback by default. A liveness probe can request `G
 
 For multiple computers, use an HTTPS reverse proxy. Preserve the external Host, Origin and Authorization headers, paths and WebSocket upgrade on `/v1/relay`. Keep `Referrer-Policy: strict-origin` on the sign-in pages. Allow 17 MiB request bodies for a 16 MiB encoded encrypted snapshot plus metadata, a timeout above 20 seconds for long polling and long-lived WebSockets. Keep credentials, tickets, account IDs and request and response bodies out of logs. Anyone who can reach the listener can start enrollment. Restrict access, rate-limit requests and review Clerk production settings before exposing an instance.
 
-When upgrading, retain the origin, Clerk issuer and persistent database. Back up the database consistently before stopping the old process. Startup adds tables and device fields in place. Existing device credentials, permissions, keys and revisions stay valid. Existing operators do not advertise new services automatically.
+When upgrading, retain the origin, Clerk issuer and persistent database. Back up the database consistently. Stop the old process before starting the new one. Upgrade each operator, including the Tet service, to support Connect API 2. Existing pairings and web grants stay in place. Old web tabs lose access and must reload. Review existing web grants before upgrading because they now authorize the account across browsers.
+
+## Run the release image
+
+The Linux amd64 image runs as `node` (UID 1000). Each versioned GitHub release includes `connect.tar.gz`, `connect-linux-amd64.oci.tar.gz`, `image.txt` with the GHCR digest and `SHA256SUMS`. Verify the downloaded files before loading the image. No registry login is needed for the archive.
+
+```sh
+sha256sum -c SHA256SUMS
+docker load -i connect-linux-amd64.oci.tar.gz
+```
+
+Use the loaded version tag or pull the digest from `image.txt`. Supply `CONNECT_ORIGIN` and `CLERK_PUBLISHABLE_KEY` through the environment. Mount a private writable volume at `/data`. On a private container network shared with the HTTPS proxy, run the following command with the actual release tag.
+
+```sh
+docker run --name connect --network proxy --read-only \
+  --env CONNECT_ORIGIN --env CLERK_PUBLISHABLE_KEY \
+  --mount type=volume,src=connect-data,dst=/data \
+  ghcr.io/nostreka/connect:vX.Y.Z
+```
+
+The image includes the private host picker and runs without a Nostreka package. For the integrated portal, verify the Linux host archive from a compatible [Nostreka release](https://github.com/nostreka/nostreka/releases), then extract it separately. Add these options before the image name, using the absolute path to the extracted `nostreka-ai` directory.
+
+```sh
+--env CONNECT_AI_DIR=/opt/nostreka-ai \
+--mount type=bind,src=/srv/nostreka-ai,dst=/opt/nostreka-ai,readonly
+```
+
+Keep the archive’s directory and file permissions (0755 and 0644 for web assets). Connect checks the `connect-api` marker in `web/page/index.html` for version `2` at startup. It serves only selected files from `web/page`, `client/view`, `shared` and `overlay`. It does not execute the host package. Never mount a live home directory or expose a Seszat endpoint.
 
 ## Trust a computer
 
@@ -44,13 +71,15 @@ A manager grants one device access to a specific host, Tet home or host’s tool
 
 The clients authenticate to `/v1/relay` with separate credentials and use a shared grant secret to establish fresh, directional AES-GCM keys. Encrypted signaling negotiates an ordered WebRTC data channel. The encrypted WebSocket path carries data when direct communication fails. The relay stays connected for acknowledgements and revocation. A reconnect establishes a fresh session and never resubmits work. The peers can learn one another’s network addresses. Connect sees the device and service relationship, timing and traffic volume.
 
-With the integrated web client, open `/`, sign in, compare the device phrase on a trusted computer and approve access to each host. Each browser profile stores its own device key. The server never serves a raw host endpoint.
+For the integrated web client, open `/web-access` once during setup. Choose **Request web access**. Compare the words and digits on your manager and approve **Web access** only for the intended services. Grant **Tet** for the contact and its attachments, and **Conversations and agents** separately on each work host. A tools grant does not open threads. Before switching Tet homes, disconnect all Tet and tools grants for the old home.
 
-One account can use one active Tet home with multiple browsers and work hosts. A Tet grant covers the contact, including its own messages and attachments. Grant each browser access to a work host separately to open threads there. Removing one grant leaves the other active. Before switching homes, explicitly disconnect all Tet and tools grants for the old home.
+After approval, any browser signed in to that Clerk account can open `/` without a manager online. The browser never inherits management, sync or native grants. Connect verifies the account session and introduces a fresh P-256 key for each tab. Operators check the manager’s encrypted grant and the local identity. The tab and operator derive per-service encryption keys. This makes the portal and its Clerk issuer trusted for web authentication.
+
+Sign out to end the current Clerk session across its tabs. A lost connection to Clerk cannot extend a tab beyond its last verified token. Connect checks signed tokens locally, so an external sign-out can take until token expiry (at most five minutes). Remove every web grant for a service to disable it across browsers. Other services keep their own grants.
 
 For a new account without the desktop app, run `nostreka-ai connect manage --origin https://connect.example.org` in a private owner terminal outside the work host account. Follow the [terminal setup instructions](https://github.com/nostreka/nostreka/blob/main/connect/OWNER.md#start-without-the-desktop-app). The operator and the browser remain separate from this manager.
 
-For a fresh deployment at another origin, use a separate data directory and browser profile. Sign in, trust the first computer, then pair the operators and web browser with that instance. The old device approvals and encrypted data stay on the original instance.
+For a fresh deployment at another origin, use a separate data directory and browser profile. Sign in, trust the first computer, then pair the operators and approve web access on that instance. The old device approvals and encrypted data stay on the original instance.
 
 ## Private host picker
 
@@ -74,7 +103,7 @@ Tickets contain 32 random bytes encoded as unpadded base64url. Connect keeps onl
 
 ## Data and removal
 
-Clerk identifies an account at enrollment and when listing or opening hosts. Connect stores a hash of the issuer and subject, public keys, device names, optional web origins, approval relationships, device credential hashes, revision numbers, encrypted payloads and expiry times. Names and web origins are readable by Connect. The operator and the network can observe connection metadata. The native clients use P-256 ECDH and HKDF-SHA-256 to protect invitations and distribute the AES-256-GCM sidebar key. Only approved readers receive that key. The server sees neither the user's conversations nor the contents of the sidebar.
+Clerk identifies an account at enrollment, when listing or opening hosts and during portal refresh. Connect stores a hash of the issuer and subject, public keys, device names, optional web origins, approval relationships, device credential hashes, revision numbers, encrypted payloads and expiry times. Names and web origins are readable by Connect. The operator and the network can observe connection metadata. The native clients use P-256 ECDH and HKDF-SHA-256 to protect invitations and distribute the AES-256-GCM sidebar key. Only approved readers receive that key. The server sees neither the user's conversations nor the contents of the sidebar.
 
 Removing a device invalidates its directory credential and discards undelivered invitations. Removing a sidebar reader rotates the key for future updates. Revocation closes the relay connection, ends direct transport and prevents reconnection even while a host is offline. The host acknowledges the removal when it returns. Older direct invitations and independent sessions require revocation on the granting service. Removal cannot erase copies a device already received.
 

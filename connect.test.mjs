@@ -8,6 +8,7 @@ import { generateKeyPair, SignJWT } from "jose";
 import WebSocket from "ws";
 import { clerkVerifier } from "./clerk.mjs";
 import { relay } from "./relay.mjs";
+import { webSessions } from "./sessions.mjs";
 import { createConnect } from "./server.mjs";
 import { digest, openStore } from "./store.mjs";
 
@@ -290,4 +291,50 @@ test("a trusted server can supply its approver without reading the sidebar or ad
   assert.throws(() => supply(browser), { status: 401 });
   assert.deepEqual(browser.call("status").grants, []);
   assert.equal(browser.call("read", { revision: 0 }).revision, 1);
+});
+
+// A signed-in tab must never inherit native grants or keep another account’s session alive.
+test("web sessions require an active service grant and end on removal, expiry or sign-out", t => {
+  const { store, link } = directory(t);
+  const owner = link();
+  owner.call("start");
+  const host = link(true, "one", undefined, undefined, { services: ["host", "tet"] });
+  owner.call("approve", { id: host.id, trustOperator: true });
+  const grant = (device, service) => ({ id: opaque(), host: host.id, device, service,
+    hostAuth: opaque(), deviceAuth: opaque(), hostBox: opaque(96), deviceBox: opaque(96) });
+  const native = link();
+  owner.call("approve", { id: native.id, routes: [grant(native.id, "host")] });
+  const web = webSessions(store);
+  const identity = { account: digest("one"), session: opaque(), expires: Date.now() + 60_000 };
+  const key = () => createECDH("prime256v1").generateKeys("base64url");
+  const tab = key();
+  assert.deepEqual(web.open(identity, tab).routes, []);
+  const legacy = link(false, "one", undefined, undefined, { web: true });
+  const read = grant(legacy.id, "host"), tet = grant(legacy.id, "tet");
+  owner.call("approve", { id: legacy.id, routes: [read, tet] });
+  const [a, b] = web.open(identity, tab).routes;
+  assert.equal(web.authorize(read.id, read.deviceAuth), undefined);
+  assert.equal(web.authorize(a.id, digest(a.token)), "device");
+  assert.equal(web.authorize(b.id, digest(a.token)), undefined);
+  assert.equal(web.forOperator(host.id, identity.account, host.call("status").routes).length, 2);
+  assert.equal(web.open(identity, tab).routes[0].id, a.id);
+  assert.deepEqual(web.open({ ...identity, account: digest("other") }, key()).routes, []);
+  assert.throws(() => web.open({ ...identity, session: opaque() }, tab), { status: 403 });
+  const other = { ...identity, session: opaque() };
+  const [independent] = web.open(other, key()).routes;
+  web.logout(other);
+  assert.equal(web.authorize(independent.id, digest(independent.token)), undefined);
+  assert.throws(() => web.open(other, key()), { status: 401 });
+  const expiring = key();
+  const [expired] = web.open({ ...identity, expires: Date.now() + 1000 }, expiring).routes;
+  web.sweep(Date.now() + 2000);
+  assert.throws(() => web.open(identity, expiring, true), { status: 401 });
+  assert.equal(web.open(identity, tab, true).routes[0].id, a.id);
+  assert.equal(web.authorize(expired.id, digest(expired.token)), undefined);
+  owner.call("revoke", { id: read.id });
+  assert.equal(web.authorize(a.id, digest(a.token)), undefined);
+  assert.equal(web.authorize(b.id, digest(b.token)), "device");
+  owner.call("remove", { id: legacy.id });
+  assert.equal(web.authorize(b.id, digest(b.token)), undefined);
+  assert.deepEqual(web.open(identity, tab).routes, []);
 });

@@ -1,65 +1,88 @@
 // SPDX-License-Identifier: MPL-2.0
-import { Connect } from "./NostrekaConnect.sys.mjs";
+import { webSecret } from "./transport.mjs";
 
-// The web device belongs to this origin and browser profile. Keep the credential
-// sealed at rest and check its public fingerprint before unlocking it.
-async function storage() {
-  const request = indexedDB.open("nostreka.connect", 1);
-  request.onupgradeneeded = () => request.result.createObjectStore("device");
-  const db = await new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-  return (operation, mode = "readonly") => new Promise((resolve, reject) => {
-    const tx = db.transaction("device", mode);
-    const result = operation(tx.objectStore("device"));
-    tx.oncomplete = () => resolve(result.result);
-    tx.onabort = () => reject(tx.error);
-  });
-}
-
-async function verify(action, id, token, signal) {
-  const response = await fetch("/v1/" + action, {
-    method: "POST", cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "same-origin",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
-    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-    body: JSON.stringify({ id }),
-  });
-  if (response.status !== 204) throw Object.assign(new Error("Cannot verify this browser."), { status: response.status });
-}
-
-export const check = (id, token, signal) => verify("check", id, token, signal);
-
-export async function device(token, signal) {
-  const store = await storage();
-  const saved = await store(s => s.get("web"));
-  const text = new TextEncoder();
-  if (saved) {
-    const { id, key, iv, box } = saved;
-    try {
-      await check(id, token, signal);
-    } catch (error) {
-      if (error.status === 410) await store(s => s.delete("web"), "readwrite");
-      throw error;
+// A tab has no device bearer, sidebar key or persistent private key. Clerk
+// stays in the login document. Only this tab can derive its conversation keys.
+export async function device(token, signal, onEnd) {
+  const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+  const raw = await crypto.subtle.exportKey("raw", pair.publicKey);
+  const publicKey = btoa(String.fromCharCode(...new Uint8Array(raw))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  let session, expiry, pending, ended = false;
+  async function post(action, bearer, keepalive = false) {
+    const response = await fetch("/v1/" + action, {
+      method: "POST", cache: "no-store", credentials: "omit", redirect: "error", keepalive,
+      signal: keepalive ? undefined : AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + bearer },
+      body: JSON.stringify(action === "logout" ? {} : { publicKey }),
+    });
+    if (!response.ok) throw Object.assign(new Error("Cannot verify this session."), { status: response.status });
+    if (response.status === 200) return response.json();
+  }
+  function end() {
+    if (ended || signal.aborted) return;
+    ended = true;
+    onEnd();
+  }
+  async function read(bearer) {
+    if (session?.expires <= Date.now()) {
+      end();
+      throw Object.assign(new Error("Session expired."), { status: 401 });
     }
-    const bytes = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: text.encode(id) }, key, box);
-    const client = await Connect.restore(JSON.parse(new TextDecoder().decode(bytes)));
-    if (client.id !== id || client.origin !== location.origin) throw new Error();
-    return client;
+    const value = await post(session ? "renew" : "web", bearer);
+    signal.throwIfAborted();
+    if (ended || (session && (session.expires <= Date.now() || value.account !== session.account || value.session !== session.session)) ||
+        !(value.expires > Date.now())) {
+      end();
+      throw Object.assign(new Error("Session changed."), { status: 401 });
+    }
+    token = bearer;
+    session = value;
+    clearTimeout(expiry);
+    expiry = setTimeout(end, value.expires - Date.now());
+    return { status: "connected", ...value };
   }
 
-  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-  const client = await Connect.begin(location.origin, "Nostreka AI · Web", signal, { web: true });
-  const { id } = client;
-  try {
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const box = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: text.encode(id) },
-      key, text.encode(JSON.stringify(client.credentials())));
-    await verify("identify", id, token, signal);
-    await store(s => s.add({ id, key, iv, box }, "web"), "readwrite");
-    return client;
-  } catch (error) {
-    await client.cancel().catch(() => {});
-    throw error;
+  const frame = document.createElement("iframe");
+  frame.hidden = true;
+  frame.src = "/session";
+  const ready = Promise.withResolvers();
+  // Use the exact same-origin frame element. Safari can report a different
+  // WindowProxy as the source of a message from a hidden frame.
+  frame.addEventListener("connect-ready", event => ready.resolve(event.detail), { signal, once: true });
+  frame.addEventListener("connect-ended", end, { signal });
+  signal.addEventListener("abort", () => {
+    clearTimeout(expiry);
+    frame.remove();
+    if (session) void post("leave", token, true).catch(() => {});
+  }, { once: true });
+  signal.throwIfAborted();
+  document.body.append(frame);
+  async function current() {
+    const timeout = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
+    const cancelled = new Promise((_, reject) => {
+      timeout.addEventListener("abort", () => reject(timeout.reason), { once: true });
+    });
+    const getToken = await Promise.race([ready.promise, cancelled]);
+    return Promise.race([getToken(), cancelled]);
   }
+  let recheck = true;
+  document.addEventListener("visibilitychange", () => { recheck = true; }, { signal, capture: true });
+  const initial = await read(token);
+  return {
+    id: initial.account,
+    async status() {
+      if (pending) await pending;
+      const renew = recheck || session.expires - Date.now() < 25000;
+      recheck = false;
+      pending = (async () => read(renew ? await current() : token))();
+      try { return await pending; } finally { pending = null; }
+    },
+    async routes(status) {
+      return Promise.all(status.routes.map(async route => ({ ...route,
+        side: "device", origin: location.origin, stun: status.stun,
+        secret: await webSecret(pair.privateKey, route.publicKey, route),
+      })));
+    },
+    logout() { void post("logout", token, true).catch(() => {}); },
+  };
 }
