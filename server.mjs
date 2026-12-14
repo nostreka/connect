@@ -4,7 +4,9 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { clerkIssuer, clerkVerifier, webOrigin } from "./clerk.mjs";
-import { digest, openStore, Rejected, requireThat, validId } from "./store.mjs";
+import { digest, openStore, Rejected, requireThat, validId, snapshotLimit } from "./store.mjs";
+import { relay } from "./relay.mjs";
+import { portal } from "./portal.mjs";
 
 const assets = new Map([
   ["/", ["index.html", "text/html; charset=utf-8"]],
@@ -41,7 +43,9 @@ async function parseBody(req, max) {
   }
 }
 
-export function createConnect({ path, origin, publishableKey, audience }, verify) {
+export function createConnect({ path, origin, publishableKey, audience, stun, aiDir }, verify) {
+  const servePortal = aiDir && portal(aiDir, origin);
+  if (stun && !/^stun:[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(stun)) throw new Error("Invalid STUN URL.");
   const issuer = clerkIssuer(publishableKey);
   const host = new URL(webOrigin(origin)).host;
   const checkSession = verify ?? clerkVerifier({ issuer, origin, audience });
@@ -79,11 +83,12 @@ export function createConnect({ path, origin, publishableKey, audience }, verify
       requireThat(req.headers.host === host, 421);
       if (req.method === "GET") {
         const path = req.url.split("?")[0];
-        if (path === "/config") return reply(res, 200, { issuer, publishableKey });
-        const asset = assets.get(path);
+        if (servePortal && servePortal(path, res)) return;
+        if (path === "/config") return reply(res, 200, { issuer, publishableKey, ...(servePortal && { portal: true }) });
+        const asset = assets.get(servePortal && path === "/login" ? "/sign-in" : path);
         requireThat(asset, 404);
         // A no-referrer policy would send Origin: null on the host form POST.
-        if (path === "/") res.setHeader("Referrer-Policy", "strict-origin");
+        if (asset.type.startsWith("text/html")) res.setHeader("Referrer-Policy", "strict-origin");
         const hostForms = path === "/" ? " https://*:*/connect http://localhost:*/connect http://127.0.0.1:*/connect" : "";
         res.setHeader("Content-Security-Policy", [
           "default-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
@@ -101,10 +106,12 @@ export function createConnect({ path, origin, publishableKey, audience }, verify
       requireThat(req.method === "POST" && /^\/v1\/[a-z]+$/.test(req.url), 404);
       const action = req.url.slice(4);
       const token = /^Bearer ([\w.=-]+)$/.exec(req.headers.authorization)?.[1];
-      const sessionAction = ["identify", "hosts", "open"].includes(action);
+      const sessionAction = ["identify", "hosts", "open", "check"].includes(action);
       requireThat(token && (sessionAction || validId(token)), 401);
-      const large = ["start", "write", "remove", "approve"].includes(action);
-      const body = await parseBody(req, large ? 4 * 1024 * 1024 + 70 * 1024 : 70 * 1024);
+      const large = ["start", "write", "remove", "approve", "recovery", "recover"].includes(action);
+      // Reject unauthenticated uploads before allocating a snapshot-sized buffer.
+      if (large) store.device(digest(token));
+      const body = await parseBody(req, large ? snapshotLimit + 512 * 1024 : 70 * 1024);
       if (sessionAction) {
         requireThat(req.headers.origin === origin, 403);
         const fields = Object.keys(body).length;
@@ -118,6 +125,10 @@ export function createConnect({ path, origin, publishableKey, audience }, verify
         }
         if (action === "hosts") return reply(res, 200, { hosts: store.hosts(account) });
         if (action === "open") return reply(res, 200, store.open(account, body.id));
+        if (action === "check") {
+          store.checkWeb(body.id, account);
+          return reply(res, 204);
+        }
         store.identify(body.id, account);
         return reply(res, 204);
       }
@@ -126,8 +137,15 @@ export function createConnect({ path, origin, publishableKey, audience }, verify
       if (action === "link") return reply(res, 201, store.link(auth, body, now));
       const d = store.device(auth, now);
       const result = store.dispatch(d, action, body, now);
+      if (action === "status" && result.routes) {
+        result.stun = stun;
+        for (const device of result.devices) {
+          if (device.operator) device.online = result.routes.some(r => r.host === device.id && tunnel.online(r.id));
+        }
+      }
+      if (["remove", "revoke", "recover"].includes(action)) tunnel.invalidate();
       if (action === "read" && !result && body.wait === true) return wait(res, d, auth, body.revision);
-      if (["write", "approve", "remove"].includes(action)) {
+      if (["write", "approve", "remove", "grant", "revoke", "retire", "recover", "recovery"].includes(action)) {
         for (const w of waiting.values()) if (w.account === d.account) w.wake();
       }
       reply(res, result ? 200 : 204, result);
@@ -137,6 +155,7 @@ export function createConnect({ path, origin, publishableKey, audience }, verify
       reply(res, error instanceof Rejected ? error.status : 500);
     }
   });
+  const tunnel = relay(server, origin, store.authorize);
   server.once("close", () => store.close());
   return server;
 }
@@ -152,8 +171,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const dir = resolve(process.env.CONNECT_DATA_DIR ?? "data");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const server = createConnect({
-    origin, publishableKey: process.env.CLERK_PUBLISHABLE_KEY,
-    audience: process.env.CLERK_AUDIENCE, path: join(dir, "connect.sqlite"),
+    origin, publishableKey: process.env.CLERK_PUBLISHABLE_KEY, aiDir: process.env.CONNECT_AI_DIR,
+    audience: process.env.CLERK_AUDIENCE, stun: process.env.CONNECT_STUN, path: join(dir, "connect.sqlite"),
   });
   server.listen(port, bind, () => console.log("Connect listening on port " + port));
 }

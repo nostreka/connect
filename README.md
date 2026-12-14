@@ -1,6 +1,6 @@
 # Nostreka Connect
 
-Connect pairs computers, keeps an encrypted copy of their shared sidebar and carries encrypted invitations to Seszat and Tet. It does not proxy agent work. Computers need a direct route to each service, such as private HTTPS over a VPN.
+Connect pairs devices, stores encrypted browser data and connects approved clients to their Seszat hosts and Tet. The host keeps the original conversations and enforces access. Each endpoint makes an outbound connection to Connect. No inbound port or certificate is needed on a paired computer.
 
 ## Run one instance
 
@@ -12,7 +12,7 @@ npm test
 npm start
 ```
 
-Open `http://127.0.0.1:8765` from the same computer. Sign in at `/` to choose a host. Start computer enrollment separately from **Tools → Connected computers** in Nostreka.
+Open `http://127.0.0.1:8765` from the same computer. Start enrollment from **Tools → Connected computers** in Nostreka. The default `/` shows the private host picker. Set `CONNECT_AI_DIR` to serve the integrated web client instead.
 
 The service listens on IPv4 loopback by default. A liveness probe can request `GET /healthz`.
 
@@ -22,18 +22,31 @@ The service listens on IPv4 loopback by default. A liveness probe can request `G
 - `CONNECT_DATA_DIR` defaults to `data` under the working directory. Use a private, persistent directory on local storage. Run a single process per database.
 - `CLERK_AUDIENCE` adds an audience check when your Clerk session tokens include one. Connect always verifies the signature, issuer, authorized party, session, subject and lifetime.
 
-For multiple computers, use a private HTTPS reverse proxy. Preserve the external Host header, the Origin and Authorization headers and the full path. Keep the picker's `Referrer-Policy: strict-origin` so the host receives the Connect origin on form submission. Allow request bodies up to 5 MiB and a response timeout above 20 seconds for long polling. Keep credentials, tickets, account IDs and request and response bodies out of logs. Restrict access to your network. Enrollment requests are public to anyone who can reach the listener. Before wider distribution, provide rate limits and review Clerk production settings.
+- `CONNECT_STUN` is an optional STUN server you operate or trust, for example `stun:stun.example.org:3478`. Without it, peers can still try reachable local addresses and use the encrypted relay.
+- `CONNECT_AI_DIR` is optional. Point it at a compatible, extracted [Nostreka AI](https://github.com/nostreka/nostreka) package containing the web assets, transport and Connect client. The portal serves only its allowlisted assets. Clerk runs in a separate login document on the same origin. Treat all scripts on this origin as trusted.
+
+For multiple computers, use an HTTPS reverse proxy. Preserve the external Host, Origin and Authorization headers, paths and WebSocket upgrade on `/v1/relay`. Keep `Referrer-Policy: strict-origin` on the sign-in pages. Allow 17 MiB request bodies for a 16 MiB encoded encrypted snapshot plus metadata, a timeout above 20 seconds for long polling and long-lived WebSockets. Keep credentials, tickets, account IDs and request and response bodies out of logs. Anyone who can reach the listener can start enrollment. Restrict access, rate-limit requests and review Clerk production settings before exposing an instance.
+
+When upgrading, retain the origin, Clerk issuer and persistent database. Back up the database consistently before stopping the old process. Startup adds tables and device fields in place. Existing device credentials, permissions, keys and revisions stay valid. Existing operators do not advertise new services automatically.
 
 ## Trust a computer
 
 1. Name the first computer and sign in. Check your account and confirm the request you started. Choose whether to share a sidebar. The first computer manages the account even with sidebar sharing off. To enable it later, choose **Share this sidebar…** on that computer.
 2. On the next computer, start another request using the same account. On a trusted computer, compare all four words and five digits with the new computer. Device names can repeat.
-3. Choose whether to share the sidebar, a reachable personal host or both. Sharing the sidebar also grants device management. Each service checks its own authorization.
-4. To receive a service from a headless machine, enroll the local operator in the Nostreka distribution. Trust its request on the receiving computer, then approve that computer at the service. An operator approved this way can offer services only to the computer that approved it. It cannot manage devices or read the sidebar.
+3. Choose device management, sidebar sharing and each service separately. The account alone does not grant data access. A web device cannot manage devices or read the sidebar.
+4. On a headless host, run `nostreka-ai connect pair --origin https://connect.example.org`. Follow the sign-in link on a trusted device, approve only the requested services and verify the approving computer on the host. An operator can offer services without access to the sidebar or device management.
 
 Requests and encrypted deliveries expire in ten minutes. An invitation from a host can expire sooner. An account can have up to 32 devices, including pending requests.
 
-## Open a host
+## Connect to a service
+
+A manager grants one device access to a specific host, Tet home or host’s tools. Each endpoint receives a separately encrypted envelope. A tools grant lets the selected Tet home submit work and manage its own jobs on that computer. It does not open a general SDK connection.
+
+The clients authenticate to `/v1/relay` with separate credentials and use a shared grant secret to establish fresh, directional AES-GCM keys. Encrypted signaling negotiates an ordered WebRTC data channel. The encrypted WebSocket path carries data when direct communication fails. The relay stays connected for acknowledgements and revocation. A reconnect establishes a fresh session and never resubmits work. The peers can learn one another’s network addresses. Connect sees the device and service relationship, timing and traffic volume.
+
+With the integrated web client, open `/`, sign in, compare the device phrase on a trusted computer and approve access to the host. Grant Tet on the same host to open its home. Each browser profile stores its own device key. The server never serves a raw host endpoint.
+
+## Private host picker
 
 Sign in to Connect with Clerk on your private network. Check the address under the host name before choosing it. The browser sends the host a one-time sign-in ticket. The host still requires an approved device before showing conversations. You can also visit the host directly. Signing in to Connect does not enroll this browser, share the sidebar or sign you out of a host.
 
@@ -57,8 +70,10 @@ Tickets contain 32 random bytes encoded as unpadded base64url. Connect keeps onl
 
 Clerk identifies an account at enrollment and when listing or opening hosts. Connect stores a hash of the issuer and subject, public keys, device names, optional web origins, approval relationships, device credential hashes, revision numbers, encrypted payloads and expiry times. Names and web origins are readable by Connect. The operator and the network can observe connection metadata. The native clients use P-256 ECDH and HKDF-SHA-256 to protect invitations and distribute the AES-256-GCM sidebar key. Only approved readers receive that key. The server sees neither the user's conversations nor the contents of the sidebar.
 
-Removing a device invalidates its directory credential and discards undelivered invitations. Removing a sidebar reader rotates the key for future updates. Revoking a service session also requires the granting machine to reconcile its grants. Keep the local operator running on headless services. An offline grant can remain usable until reconciliation. Removal cannot erase copies a device already received.
+Removing a device invalidates its directory credential and discards undelivered invitations. Removing a sidebar reader rotates the key for future updates. Revocation closes the relay connection, ends direct transport and prevents reconnection even while a host is offline. The host acknowledges the removal when it returns. Older direct invitations and independent sessions require revocation on the granting service. Removal cannot erase copies a device already received.
 
-Keep an enrolled manager available. There is no recovery key or server-side decryption. Preserve the SQLite database together with its write-ahead log when making a consistent backup. Restoring an old database can restore earlier device membership. Check the trusted devices and each service's grants before reconnecting clients.
+A manager with sidebar access can create a single-use recovery key. Store it separately. A new device must sign in to the same account and present the key to recover management and sync. Recovery grants no host sessions. Remove lost devices and create a fresh key after recovery. Replacing the key or removing its creator invalidates the previous key. Without a trusted reader or a valid key, Connect cannot recover encrypted data.
+
+Preserve the SQLite database together with its write-ahead log when making a consistent backup. Restoring an old database can restore earlier device membership. Check the trusted devices and each service’s grants before reconnecting clients.
 
 Code is licensed under MPL-2.0. See [trademarks](TRADEMARK.md) and the [font license](web/OFL.txt).

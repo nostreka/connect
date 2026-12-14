@@ -19,7 +19,9 @@ const encoded = (v, min, max) => typeof v === "string" && v.length >= min &&
   v.length <= max && /^[\w-]+$/.test(v) && Buffer.from(v, "base64url").toString("base64url") === v;
 export const validId = v => encoded(v, 43, 43);
 const validKeyBox = v => encoded(v, 80, 512);
-const validSnapshot = v => encoded(v, 40, 4 * 1024 * 1024);
+export const snapshotLimit = 16 * 1024 * 1024;
+const validSnapshot = v => encoded(v, 40, snapshotLimit);
+const services = ["host", "tet", "tools"];
 const maxDevices = 32;
 const linkTTL = 10 * 60 * 1000;
 
@@ -60,20 +62,40 @@ export function openStore(path) {
     );
     CREATE INDEX IF NOT EXISTS membership ON devices(account);
     CREATE INDEX IF NOT EXISTS pending ON devices(expires);
+    CREATE TABLE IF NOT EXISTS routes (
+      id TEXT PRIMARY KEY, host TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+      device TEXT NOT NULL, service TEXT NOT NULL, issuer TEXT NOT NULL,
+      hostAuth TEXT, deviceAuth TEXT, hostBox TEXT, deviceBox TEXT,
+      pending INTEGER NOT NULL DEFAULT 0, UNIQUE(host,device,service)
+    );
+    CREATE TRIGGER IF NOT EXISTS retire_routes AFTER DELETE ON devices BEGIN
+      UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, hostBox=NULL, deviceBox=NULL
+        WHERE device=OLD.id OR issuer=OLD.id;
+    END;
     CREATE TABLE IF NOT EXISTS deliveries (
       id TEXT PRIMARY KEY, sender TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
       recipient TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
       box TEXT NOT NULL, expires INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS recoveries (
+      account TEXT PRIMARY KEY REFERENCES accounts(id),
+      device TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+      proof TEXT NOT NULL, publicKey TEXT NOT NULL, box TEXT NOT NULL, keyBox TEXT NOT NULL,
+      keySender TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0, retry INTEGER NOT NULL DEFAULT 0
+    );
   `);
   const statement = sql => db.prepare(sql);
-  if (!statement("PRAGMA table_info(devices)").all().some(column => column.name === "webOrigin")) {
+  const fields = statement("PRAGMA table_info(devices)").all().map(row => row.name);
+  if (!fields.includes("services")) db.exec(`ALTER TABLE devices ADD COLUMN services TEXT NOT NULL DEFAULT '[]'`);
+  if (!fields.includes("web")) db.exec("ALTER TABLE devices ADD COLUMN web INTEGER NOT NULL DEFAULT 0");
+  if (!fields.includes("webOrigin")) {
     db.exec("ALTER TABLE devices ADD COLUMN webOrigin TEXT");
   }
   const find = id => statement("SELECT * FROM devices WHERE id = ?").get(id);
   const state = account => statement("SELECT revision,epoch FROM accounts WHERE id = ?").get(account);
+  const recoveryOf = account => statement("SELECT * FROM recoveries WHERE account = ?").get(account);
   const roster = (account, now) => statement(`
-    SELECT id,publicKey,name,expires,approvedBy,manager,operator,webOrigin,keyBox IS NOT NULL AS sidebar
+    SELECT id,publicKey,name,expires,approvedBy,manager,operator,webOrigin,web,services,keyBox IS NOT NULL AS sidebar
     FROM devices WHERE account = ? AND (expires IS NULL OR expires > ?) ORDER BY rowid
   `).all(account, now);
 
@@ -89,8 +111,12 @@ export function openStore(path) {
     }
   }
 
-  function link(auth, { publicKey, name, operator = false, webOrigin }, now) {
+  function link(auth, { publicKey, name, operator = false, webOrigin, web = false, services: offered = [] }, now) {
     requireThat(typeof operator === "boolean");
+    requireThat(typeof web === "boolean" && !(web && operator));
+    requireThat(Array.isArray(offered) && offered.length <= services.length && (!offered.length || operator) &&
+      offered.every(s => services.includes(s)) && new Set(offered).size === offered.length);
+    const published = JSON.stringify(offered);
     requireThat(webOrigin === undefined || (operator && validHostOrigin(webOrigin)));
     const id = deviceId(publicKey);
     requireThat(typeof name === "string" && name.trim() === name && name.length >= 1 &&
@@ -100,13 +126,15 @@ export function openStore(path) {
     const previous = find(id);
     if (previous) {
       requireThat(previous.auth === auth && previous.expires && previous.name === name &&
-        !!previous.operator === operator && previous.webOrigin === (webOrigin ?? null), 409);
+        !!previous.operator === operator && previous.webOrigin === (webOrigin ?? null) &&
+        !!previous.web === web && previous.services === published, 409);
       return { id, expires: previous.expires };
     }
     requireThat(statement("SELECT COUNT(*) AS n FROM devices WHERE expires IS NOT NULL").get().n < 1000, 429);
     const expires = now + linkTTL;
-    requireThat(statement(`INSERT OR IGNORE INTO devices(id,auth,publicKey,name,expires,operator,webOrigin)
-      VALUES (?,?,?,?,?,?,?)`).run(id, auth, publicKey, name, expires, Number(operator), webOrigin ?? null).changes, 409);
+    requireThat(statement(`INSERT OR IGNORE INTO devices(id,auth,publicKey,name,expires,operator,webOrigin,web,services)
+      VALUES (?,?,?,?,?,?,?,?,?)`).run(id, auth, publicKey, name, expires, Number(operator), webOrigin ?? null,
+        Number(web), published).changes, 409);
     return { id, expires };
   }
 
@@ -149,33 +177,75 @@ export function openStore(path) {
     statement("UPDATE devices SET account = ? WHERE id = ?").run(account, id);
   }
 
+  function checkWeb(id, account) {
+    const row = find(id);
+    requireThat(row && (!row.expires || row.expires > Date.now()), 410);
+    requireThat(row.web && row.account === account, 403);
+  }
+
   function device(auth, now = Date.now()) {
     const d = statement("SELECT * FROM devices WHERE auth = ?").get(auth);
     requireThat(d && (d.expires === null || d.expires > now), 401);
     return d;
   }
 
+  function authorize(id, hash, withTet) {
+    if (withTet && !statement(`SELECT 1 FROM routes h JOIN routes t ON h.host=t.host AND h.device=t.device
+      WHERE h.id=? AND h.service='host' AND t.id=? AND t.service='tet' AND t.pending=0`).get(id, withTet)) return;
+    const row = statement("SELECT hostAuth,deviceAuth FROM routes WHERE id=? AND pending=0").get(id);
+    if (!hash) return !!row;
+    if (row?.hostAuth === hash) return "host";
+    if (row?.deviceAuth === hash) return "device";
+  }
+
+  function routes(d) {
+    return statement(`
+      SELECT r.id,r.host,r.device,r.service,r.issuer,r.pending, s.publicKey AS sender,
+        CASE WHEN r.host=? THEN r.hostBox WHEN r.device=? THEN r.deviceBox END AS box
+      FROM routes r JOIN devices h ON h.id=r.host LEFT JOIN devices s ON r.issuer=s.id
+      WHERE h.account=? AND (? OR r.host=? OR r.device=?)
+    `).all(d.id, d.id, d.account, d.manager, d.id, d.id).map(r => ({ ...r, pending: !!r.pending }));
+  }
+
+  function addRoute(d, r) {
+    requireThat(d.manager && r && [r.id, r.host, r.device, r.hostAuth, r.deviceAuth].every(validId) &&
+      r.host !== r.device && r.hostAuth !== r.deviceAuth && services.includes(r.service) &&
+      encoded(r.hostBox, 80, 2048) && encoded(r.deviceBox, 80, 2048));
+    const host = find(r.host), client = find(r.device);
+    requireThat(host?.account === d.account && host.operator && !host.expires && host.approvedBy === d.id &&
+      JSON.parse(host.services).includes(r.service) && client?.account === d.account && !client.expires, 403);
+    if (r.service === "tools") {
+      requireThat(client.operator && client.approvedBy === d.id && JSON.parse(client.services).includes("tet"), 403);
+    } else requireThat(!client.operator, 403);
+    requireThat(statement(`INSERT OR IGNORE INTO routes(id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox)
+      VALUES (?,?,?,?,?,?,?,?,?)`).run(r.id, r.host, r.device, r.service, d.id, r.hostAuth, r.deviceAuth,
+        r.hostBox, r.deviceBox).changes, 409);
+  }
+
   function status(d, now) {
     if (!d.account) return { status: "sign-in" };
     const current = state(d.account);
-    if (d.expires) return { status: current ? "pending" : "first" };
+    if (d.expires) return current ? { status: "pending", recovery: !!recoveryOf(d.account) } : { status: "first" };
     const devices = roster(d.account, now)
-      .filter(row => d.manager || row.id === d.id || (d.operator && row.id === d.approvedBy))
+      .filter(row => d.manager || row.id === d.id || (d.keyBox && row.sidebar) || (d.operator && row.id === d.approvedBy))
       .map(row => ({
         id: row.id, publicKey: row.publicKey, name: row.name, pending: !!row.expires,
         sidebar: !!row.sidebar, manager: !!row.manager, operator: !!row.operator, approvedBy: row.approvedBy,
-        webOrigin: row.webOrigin,
+        webOrigin: row.webOrigin, services: JSON.parse(row.services), web: !!row.web,
       }));
     const grants = statement(`
       SELECT g.id, g.box, s.publicKey AS sender FROM deliveries g
       JOIN devices s ON s.id = g.sender WHERE recipient = ? AND g.expires > ?
     `).all(d.id, now);
-    return { status: "connected", manager: !!d.manager, devices, grants,
+    const saved = recoveryOf(d.account);
+    return { status: "connected", manager: !!d.manager, devices, grants, routes: routes(d), recovery: !!saved,
       ...(d.operator ? { accountId: d.account } : {}),
-      ...(d.keyBox ? { ...current, key: { box: d.keyBox, sender: d.keySender } } : {}) };
+      ...(d.keyBox ? { ...current, key: { box: d.keyBox, sender: d.keySender } } : {}),
+      ...(d.keyBox && saved ? { recoveryKey: saved.publicKey } : {}) };
   }
 
   function start(d, { box, key }) {
+    requireThat(!d.web && d.services === "[]", 403);
     const sidebar = box !== undefined || key !== undefined;
     requireThat(d.account && (d.expires || (sidebar && d.manager && !d.keyBox)), 403);
     if (sidebar) requireThat(validSnapshot(box) && validKeyBox(key));
@@ -192,19 +262,22 @@ export function openStore(path) {
     });
   }
 
-  function approve(d, { id, key, epoch, grant, revision, box, trustOperator = false }, now) {
+  function approve(d, { id, key, epoch, grant, revision, box, trustOperator = false, manager = false, routes = [] }, now) {
+    requireThat(typeof manager === "boolean" && Array.isArray(routes) && routes.length <= maxDevices * 3);
     // A server approved by a browser can deliver its own encrypted invitations
     // only to that browser. It never needs a sidebar key or management rights.
     const supplying = d.operator && !d.manager && d.approvedBy === id;
     requireThat(d.manager || supplying, 403);
-    requireThat(validId(id) && id !== d.id && (grant || key || trustOperator === true));
+    requireThat(validId(id) && id !== d.id && (grant || key || trustOperator === true || manager || routes.length));
     const other = find(id);
     requireThat(other?.account === d.account && (other.expires === null || other.expires > now), 404);
     if (supplying) {
-      requireThat(other.manager && !other.expires && grant && !key && !trustOperator, 403);
+      requireThat(other.manager && !other.expires && grant && !key && !trustOperator && !manager && !routes.length, 403);
     } else {
       requireThat(other.expires, 409);
-      requireThat(trustOperator === !!other.operator && (!trustOperator || (!grant && !key)), 403);
+      requireThat(trustOperator === !!other.operator && (!trustOperator || (!grant && !key && !manager)), 403);
+      requireThat(!other.web || (!key && !grant && !manager), 403);
+      requireThat(routes.every(r => r && (r.host === id || r.device === id)));
     }
     if (key) {
       requireThat(d.keyBox && !other.keyBox, 403);
@@ -224,17 +297,18 @@ export function openStore(path) {
           VALUES(?,?,?,?,?)`).run(grant.id, d.id, id, grant.box, now + linkTTL).changes, 409);
       }
       if (other.expires) {
-        statement("UPDATE devices SET expires=NULL, approvedBy=? WHERE id=?").run(d.id, id);
+        statement("UPDATE devices SET expires=NULL, approvedBy=?,manager=? WHERE id=?").run(d.id, Number(manager), id);
       }
+      for (const route of routes) addRoute(d, route);
       if (key) {
         statement("UPDATE accounts SET revision=revision+1, box=? WHERE id=?").run(box, d.account);
-        statement("UPDATE devices SET manager=1, keyBox=?, keySender=? WHERE id=?")
+        statement("UPDATE devices SET keyBox=?, keySender=? WHERE id=?")
           .run(key, d.publicKey, id);
       }
     });
   }
 
-  function remove(d, { id, revision, box, keys }, now) {
+  function remove(d, { id, revision, box, keys, recovery }, now) {
     requireThat(validId(id));
     requireThat(d.manager || id === d.id, 403);
     const active = roster(d.account, now);
@@ -250,6 +324,11 @@ export function openStore(path) {
         readers.every(row => keys.some(k => k?.id === row.id && validKeyBox(k.box))), 409);
       requireThat(state(d.account).revision === revision, 409);
     }
+    // A rotation also wraps the new key to the recovery key. Removing the
+    // device that created it deletes it through the foreign key instead.
+    const saved = recoveryOf(d.account);
+    const rewrap = victim.sidebar && saved && saved.device !== id;
+    if (rewrap) requireThat(recovery?.id === digest(saved.publicKey) && validKeyBox(recovery.box), 409);
     transaction(() => {
       if (victim.sidebar) {
         for (const k of keys) {
@@ -258,6 +337,10 @@ export function openStore(path) {
         }
         statement("UPDATE accounts SET revision=revision+1, epoch=epoch+1, box=? WHERE id=?")
           .run(box, d.account);
+        if (rewrap) {
+          statement("UPDATE recoveries SET keyBox=?, keySender=? WHERE account=?")
+            .run(recovery.box, d.publicKey, d.account);
+        }
       }
       statement("DELETE FROM devices WHERE account=? AND operator=1 AND approvedBy=?").run(d.account, id);
       statement("DELETE FROM devices WHERE id=? AND account=?").run(id, d.account);
@@ -269,6 +352,58 @@ export function openStore(path) {
     }
   }
 
+  // An independent recovery key restores the sidebar and device management on
+  // a new device after the trusted ones are lost. Signing in to the account
+  // binds that device, and the key is the second condition. Connect keeps a
+  // digest of the key's proof, a recovery public key, its private key sealed
+  // with the recovery key and the sidebar key wrapped to it as to a reader.
+  function replaceRecovery(d, { previous, proof, publicKey, privateKey, key, epoch, revision, box }) {
+    requireThat(d.manager && d.keyBox, 403);
+    requireThat(validId(proof) && deviceId(publicKey) && encoded(privateKey, 80, 8192) && validKeyBox(key) &&
+      validSnapshot(box) && (previous === null || validId(previous)));
+    const current = state(d.account);
+    const saved = recoveryOf(d.account);
+    requireThat(current.epoch === epoch && current.revision === revision &&
+      (saved ? digest(saved.publicKey) : null) === previous, 409);
+    transaction(() => {
+      statement("UPDATE accounts SET revision=revision+1, box=? WHERE id=?").run(box, d.account);
+      statement(`INSERT OR REPLACE INTO recoveries(account,device,proof,publicKey,box,keyBox,keySender)
+        VALUES (?,?,?,?,?,?,?)`).run(d.account, d.id, digest(proof), publicKey, privateKey, key, d.publicKey);
+    });
+  }
+
+  // Without a key, a correct proof returns the sealed material. With one, the
+  // pending device joins as a manager and reader and the recovery key is spent.
+  // Recovery restores no host session, invitation or operator.
+  function recover(d, { proof, key, epoch, revision, box }, now) {
+    requireThat(d.account && d.expires && !d.web && d.services === "[]", 403);
+    requireThat(validId(proof));
+    const saved = recoveryOf(d.account);
+    requireThat(saved, 404);
+    requireThat(saved.retry <= now, 429);
+    if (digest(proof) !== saved.proof) {
+      // Five wrong keys per account, then one attempt an hour.
+      const failures = saved.failures + 1;
+      statement("UPDATE recoveries SET failures=?, retry=? WHERE account=?")
+        .run(failures, failures >= 5 ? now + 60 * 60 * 1000 : 0, d.account);
+      throw new Rejected(403);
+    }
+    if (saved.failures) statement("UPDATE recoveries SET failures=0, retry=0 WHERE account=?").run(d.account);
+    const current = statement("SELECT revision,epoch,box FROM accounts WHERE id=?").get(d.account);
+    if (key === undefined) {
+      return { ...current, recovery: { publicKey: saved.publicKey, box: saved.box },
+        key: { sender: saved.keySender, box: saved.keyBox } };
+    }
+    requireThat(validKeyBox(key) && validSnapshot(box));
+    requireThat(current.epoch === epoch && current.revision === revision, 409);
+    transaction(() => {
+      statement("UPDATE accounts SET revision=revision+1, box=? WHERE id=?").run(box, d.account);
+      statement("UPDATE devices SET expires=NULL, manager=1, keyBox=?, keySender=? WHERE id=?")
+        .run(key, d.publicKey, d.id);
+      statement("DELETE FROM recoveries WHERE account=?").run(d.account);
+    });
+  }
+
   function dispatch(d, action, body, now = Date.now()) {
     if (action === "status") return status(d, now);
     if (action === "cancel") {
@@ -277,10 +412,27 @@ export function openStore(path) {
       return;
     }
     if (action === "start") return start(d, body);
+    if (action === "recover") return recover(d, body, now);
     requireThat(!d.expires && d.account, 403);
+    if (action === "recovery") return replaceRecovery(d, body);
     if (action === "redeem") return redeem(d, body, now);
     if (action === "approve") return approve(d, body, now);
     if (action === "remove") return remove(d, body, now);
+    if (action === "grant") return addRoute(d, body);
+    if (action === "revoke" || action === "retire") {
+      requireThat(validId(body.id));
+      const route = routes(d).find(r => r.id === body.id);
+      requireThat(route, 404);
+      if (action === "retire") {
+        requireThat(route.host === d.id && route.pending, 403);
+        statement("DELETE FROM routes WHERE id=?").run(route.id);
+      } else {
+        requireThat(d.manager || route.host === d.id || route.device === d.id, 403);
+        statement(`UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, hostBox=NULL, deviceBox=NULL
+          WHERE id=?`).run(route.id);
+      }
+      return;
+    }
     if (action === "accept") {
       requireThat(validId(body.id));
       statement("DELETE FROM deliveries WHERE id=? AND recipient=?").run(body.id, d.id);
@@ -300,5 +452,5 @@ export function openStore(path) {
       WHERE id=? AND revision=?`).run(box, d.account, revision).changes, 409);
   }
 
-  return { link, identify, hosts, open, device, dispatch, close: () => db.close() };
+  return { link, identify, checkWeb, hosts, open, device, dispatch, authorize, close: () => db.close() };
 }

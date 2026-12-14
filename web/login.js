@@ -4,6 +4,7 @@
 const get = id => document.getElementById(id);
 const slot = "connect-request";
 const pairing = location.pathname === "/sign-in";
+const portal = location.pathname === "/login";
 const id = pairing && (location.hash ? location.hash.slice(1) : sessionStorage.getItem(slot));
 
 // Persist only the public-key fingerprint across Clerk's redirect. The device
@@ -52,7 +53,8 @@ function load(url, publishableKey) {
 }
 
 async function signIn() {
-  const { issuer, publishableKey } = await (await fetch("/config", { redirect: "error" })).json();
+  const { issuer, publishableKey, portal: enabled } = await (await fetch("/config", { redirect: "error" })).json();
+  if (portal && !enabled) return location.replace("/");
   await Promise.all([
     load(issuer + "/npm/@clerk/ui@1.47.5/dist/ui.browser.js"),
     load(issuer + "/npm/@clerk/clerk-js@6.50.4/dist/clerk.browser.js", publishableKey),
@@ -78,11 +80,14 @@ async function signIn() {
     signInForceRedirectUrl: returnTo, signUpForceRedirectUrl: returnTo,
     afterSignOutUrl: location.origin + "/", telemetry: { disabled: true } });
   get("footnote").hidden = !pairing;
+  const signOutRequested = portal && sessionStorage.getItem("connect-sign-out");
+  if (portal) sessionStorage.removeItem("connect-sign-out");
   if (!clerk.session) {
     clerk.addListener(({ session }) => {
       if (session?.status === "active") location.replace(returnTo);
     });
     if (pairing) get("message").hidden = true;
+    else if (portal) show("Open Nostreka AI", "Sign in to continue your conversations.");
     else show("Open a host", "Sign in to see your approved hosts on the private network.");
     clerk.mountSignIn(get("auth"), { routing: "virtual", forceRedirectUrl: returnTo,
       signUpForceRedirectUrl: returnTo, withSignUp: true });
@@ -103,12 +108,26 @@ async function signIn() {
     signOut.disabled = true;
     show("Signing out…", "");
     try {
+      if (enabled) {
+        const tabs = new BroadcastChannel("nostreka.sign-out");
+        tabs.postMessage("sign-out");
+        tabs.close();
+      }
       await clerk.signOut();
     } catch {
       show("Couldn’t sign out", "Check your connection and try again.");
       signOut.disabled = false;
     }
   };
+  if (portal) {
+    if (signOutRequested) return signOut.onclick();
+    // The destination consumes this once and verifies the device binding on
+    // the server. No Clerk code runs in the conversation document.
+    const token = await session.getToken({ skipCache: true });
+    if (!token || clerk.session?.id !== session.id || signOut.disabled) throw new Error();
+    sessionStorage.setItem("connect-session", token);
+    return location.replace("/");
+  }
   if (!pairing) return listHosts(session);
 
   show("Finish signing in", "Continue only if you started this request in Connected computers.");

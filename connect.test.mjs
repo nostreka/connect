@@ -30,14 +30,47 @@ const opaque = (size = 32) => randomBytes(size).toString("base64url");
 function directory(t) {
   const store = openStore(":memory:");
   t.after(() => store.close());
-  function link(operator = false, account = "one", webOrigin, publicKey = createECDH("prime256v1").generateKeys("base64url")) {
+  function link(operator = false, account = "one", webOrigin, publicKey = createECDH("prime256v1").generateKeys("base64url"), options) {
     const auth = opaque();
-    const { id } = store.link(auth, { name: "Computer", publicKey, operator, webOrigin }, Date.now());
+    const { id } = store.link(auth, { name: "Computer", publicKey, operator, webOrigin, ...options }, Date.now());
     store.identify(id, digest(account));
     return { id, publicKey, call: (action, body = {}) => store.dispatch(store.device(auth), action, body) };
   }
   return { store, link };
 }
+
+// A removed browser must lose both sides of its grants before an offline host comes back.
+test("relay access is per service and stops before the host acknowledges revocation", t => {
+  const { store, link } = directory(t);
+  const owner = link();
+  owner.call("start");
+  const host = link(true, "one", undefined, undefined, { services: ["host", "tet"] });
+  const web = link(false, "one", undefined, undefined, { web: true });
+  owner.call("approve", { id: host.id, trustOperator: true });
+  const grant = service => ({ id: opaque(), host: host.id, device: web.id, service,
+    hostAuth: opaque(), deviceAuth: opaque(), hostBox: opaque(96), deviceBox: opaque(96) });
+  const read = grant("host"), tet = grant("tet");
+  assert.throws(() => owner.call("grant", read), { status: 403 });
+  assert.throws(() => web.call("start"), { status: 403 });
+  assert.throws(() => store.checkWeb(web.id, digest("other")), { status: 403 });
+  owner.call("approve", { id: web.id, routes: [read, tet] });
+  assert.equal(store.authorize(read.id, read.hostAuth, tet.id), "host");
+  assert.equal(store.authorize(read.id, read.deviceAuth), "device");
+  assert.equal(store.authorize(read.id, tet.deviceAuth), undefined);
+  assert.throws(() => web.call("read", { revision: 0 }), { status: 403 });
+  owner.call("revoke", { id: tet.id });
+  assert.equal(store.authorize(read.id, read.hostAuth, tet.id), undefined);
+  assert.equal(store.authorize(read.id, read.hostAuth), "host");
+  owner.call("remove", { id: web.id });
+  assert.equal(store.authorize(read.id, read.hostAuth), undefined);
+  assert.equal(store.authorize(read.id, read.deviceAuth), undefined);
+  assert.throws(() => store.checkWeb(web.id, digest("one")), { status: 410 });
+  for (const route of host.call("status").routes) {
+    assert.ok(route.pending && !route.box);
+    host.call("retire", { id: route.id });
+  }
+  assert.deepEqual(host.call("status").routes, []);
+});
 
 test("the picker lists only explicitly published hosts approved on this account until removal", t => {
   const { store, link } = directory(t);
