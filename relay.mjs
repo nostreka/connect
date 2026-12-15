@@ -4,8 +4,11 @@ import { digest, validId } from "./store.mjs";
 
 // One connection per end of a grant. Only the first frame contains a
 // credential. Neither signaling nor the application protocol is visible here.
-export function relay(server, origin, authorize) {
+export function relay(server, origin, authorize, { stallTimeout = 15_000 } = {}) {
   const expectedHost = new URL(origin).host;
+  const highWater = 512 * 1024;
+  const lowWater = 256 * 1024;
+  const hardLimit = 4 * 1024 * 1024;
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024, perMessageDeflate: false });
   const pairs = new Map();
   const webIdentities = new Map(), boundToHost = new Map(), boundWithTet = new Map();
@@ -90,8 +93,25 @@ export function relay(server, origin, authorize) {
             credit = Math.min(16 * 1024 * 1024, credit + (now - last) * 4096) - bytes.length - 256;
             last = now;
             const peer = pair[other];
-            if (!binary || !peer || credit < 0 || peer.bufferedAmount > 2 * 1024 * 1024) return end(id, 4008);
-            peer.send(bytes, { binary: true });
+            if (!binary || !peer || credit < 0 || peer.bufferedAmount > hardLimit) return end(id, 4008);
+            if (peer.bufferedAmount + bytes.length > highWater) {
+              if (!ws.stallTimer) {
+                ws.pause();
+                ws.stallTimer = setTimeout(() => {
+                  ws.stallTimer = null;
+                  if (pairs.get(id) === pair) end(id, 4008);
+                }, stallTimeout);
+              }
+              peer.send(bytes, { binary: true }, () => {
+                if (ws.stallTimer && peer.bufferedAmount <= lowWater) {
+                  clearTimeout(ws.stallTimer);
+                  ws.stallTimer = null;
+                  if (ws.readyState === 1) ws.resume();
+                }
+              });
+            } else {
+              peer.send(bytes, { binary: true });
+            }
           });
         } catch { ws.close(4003); }
       });
@@ -107,7 +127,12 @@ export function relay(server, origin, authorize) {
       if (pair.host?.webIdentity) delIndex(webIdentities, pair.host.webIdentity, id);
       if (pair.host?.webHost) delIndex(boundToHost, pair.host.webHost, id);
       if (pair.host?.withTet) delIndex(boundWithTet, pair.host.withTet, id);
-      for (const ws of Object.values(pair)) ws.close(code);
+      for (const ws of Object.values(pair)) {
+        if (ws.stallTimer) { clearTimeout(ws.stallTimer); ws.stallTimer = null; }
+        if (ws.isPaused) ws.resume();
+        if (code === 4008 && ws.bufferedAmount > highWater) ws.terminate();
+        else ws.close(code);
+      }
     }
     const hosted = boundToHost.get(id);
     if (hosted) {
@@ -117,6 +142,7 @@ export function relay(server, origin, authorize) {
   }
   const heartbeat = setInterval(() => {
     for (const ws of sockets.clients) {
+      if (ws.isPaused) { ws.alive = true; continue; }
       if (!ws.alive) ws.terminate();
       else { ws.alive = false; ws.ping(); }
     }

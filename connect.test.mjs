@@ -578,3 +578,59 @@ test("status and renew long-polls wake immediately on web session changes, revoc
   assert.equal((await post("logout", "member", {})).status, 204);
   assert.equal((await waitingLogout).status, 401);
 });
+
+// Catches regressions where a momentarily slow relay receiver is killed with 4008 instead of backpressured, or a dead receiver hangs forever.
+test("relay pauses and resumes on slow receiver drain, and closes with 4008 if stalled past timeout", { timeout: 5000 }, async t => {
+  const { store, link } = directory(t);
+  const owner = link();
+  owner.call("start");
+  const host = link(true, "one", undefined, undefined, { services: ["host"] });
+  const dev = link();
+  owner.call("approve", { id: host.id, trustOperator: true });
+  const routeId = opaque(), hostTok = opaque(), devTok = opaque();
+  owner.call("approve", {
+    id: dev.id,
+    routes: [{ id: routeId, host: host.id, device: dev.id, service: "host",
+      hostAuth: digest(hostTok), deviceAuth: digest(devTok), hostBox: opaque(96), deviceBox: opaque(96) }],
+  });
+
+  const srv = createServer();
+  srv.listen(0, "127.0.0.1");
+  await once(srv, "listening");
+  t.after(() => srv.close());
+  const port = srv.address().port;
+  relay(srv, "http://127.0.0.1:" + port, store.authorize, { stallTimeout: 300 });
+
+  async function openPair() {
+    const a = new WebSocket(`ws://127.0.0.1:${port}/v1/relay`);
+    const b = new WebSocket(`ws://127.0.0.1:${port}/v1/relay`);
+    t.after(() => { a.terminate(); b.terminate(); });
+    await Promise.all([once(a, "open"), once(b, "open")]);
+    a.send(JSON.stringify({ id: routeId, token: hostTok, nonce: opaque() }));
+    b.send(JSON.stringify({ id: routeId, token: devTok, nonce: opaque() }));
+    await Promise.all([once(a, "message"), once(b, "message")]);
+    return [a, b];
+  }
+
+  // 1. Transient slow receiver pauses for 120ms (< stallTimeout 300ms) and receives all 60 frames (~3 MiB) without 4008.
+  const [a1, b1] = await openPair();
+  let closed1 = null;
+  a1.on("close", code => { closed1 = code; });
+  b1._socket.pause();
+  setTimeout(() => b1._socket.resume(), 120);
+  const chunk = randomBytes(48 * 1024);
+  let got = 0;
+  const allGot = new Promise(resolve => b1.on("message", () => { if (++got === 60) resolve(); }));
+  for (let i = 0; i < 60; i++) a1.send(chunk, { binary: true });
+  await allGot;
+  assert.equal(closed1, null);
+  a1.close(); b1.close();
+  await new Promise(r => setTimeout(r, 30));
+
+  // 2. Permanently stalled receiver exceeds stallTimeout / hardLimit and terminates cleanly with 4008.
+  const [a2, b2] = await openPair();
+  const closed2 = once(a2, "close").then(([code]) => code);
+  b2._socket.pause();
+  for (let i = 0; i < 120 && a2.readyState === 1; i++) a2.send(chunk, { binary: true });
+  assert.equal(await closed2, 4008);
+});
