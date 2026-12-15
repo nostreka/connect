@@ -5,10 +5,23 @@ import { digest, validId } from "./store.mjs";
 // One connection per end of a grant. Only the first frame contains a
 // credential. Neither signaling nor the application protocol is visible here.
 export function relay(server, origin, authorize) {
+  const expectedHost = new URL(origin).host;
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024, perMessageDeflate: false });
   const pairs = new Map();
+  const webIdentities = new Map(), boundToHost = new Map(), boundWithTet = new Map();
+  function addIndex(map, key, id) {
+    let set = map.get(key);
+    if (!set) map.set(key, set = new Set());
+    set.add(id);
+  }
+  function delIndex(map, key, id) {
+    const set = map.get(key);
+    if (!set) return;
+    set.delete(id);
+    if (!set.size) map.delete(key);
+  }
   server.on("upgrade", (req, socket, head) => {
-    if (req.url !== "/v1/relay" || req.headers.host !== new URL(origin).host ||
+    if (req.url !== "/v1/relay" || req.headers.host !== expectedHost ||
         (req.headers.origin && req.headers.origin !== origin) || sockets.clients.size >= 1024) {
       return socket.destroy();
     }
@@ -40,6 +53,7 @@ export function relay(server, origin, authorize) {
           pair = pairs.get(id) ?? {};
           pairs.set(id, pair);
           pair[side] = ws;
+          if (withTet) addIndex(boundWithTet, withTet, id);
           ws.nonce = request.nonce;
           const other = side === "host" ? "device" : "host";
           if (pair[other]) {
@@ -58,13 +72,18 @@ export function relay(server, origin, authorize) {
               if (!validId(tag) || extra !== undefined) return end(id, 4003);
               if (role === "host") {
                 ws.webIdentity = tag;
+                addIndex(webIdentities, tag, id);
                 return ws.send(id);
               }
               if (role !== "tet") return end(id, 4003);
-              const matches = [...pairs].filter(([key, p]) => p.host?.webIdentity === tag && peerConnected(p) &&
-                authorize(id, null, null, key));
+              const matches = [];
+              for (const key of webIdentities.get(tag) ?? []) {
+                const p = pairs.get(key);
+                if (p?.host?.webIdentity === tag && peerConnected(p) && authorize(id, null, null, key)) matches.push(key);
+              }
               if (matches.length !== 1) return end(id, 4000);
-              ws.webHost = matches[0][0];
+              ws.webHost = matches[0];
+              addIndex(boundToHost, ws.webHost, id);
               return ws.send(ws.webHost);
             }
             const now = Date.now();
@@ -83,9 +102,18 @@ export function relay(server, origin, authorize) {
   }
   function end(id, code) {
     const pair = pairs.get(id);
-    pairs.delete(id);
-    for (const ws of Object.values(pair ?? {})) ws.close(code);
-    for (const [key, p] of pairs) if (p.host?.webHost === id) end(key, 4000);
+    if (pair) {
+      pairs.delete(id);
+      if (pair.host?.webIdentity) delIndex(webIdentities, pair.host.webIdentity, id);
+      if (pair.host?.webHost) delIndex(boundToHost, pair.host.webHost, id);
+      if (pair.host?.withTet) delIndex(boundWithTet, pair.host.withTet, id);
+      for (const ws of Object.values(pair)) ws.close(code);
+    }
+    const hosted = boundToHost.get(id);
+    if (hosted) {
+      boundToHost.delete(id);
+      for (const key of [...hosted]) end(key, 4000);
+    }
   }
   const heartbeat = setInterval(() => {
     for (const ws of sockets.clients) {
@@ -95,8 +123,20 @@ export function relay(server, origin, authorize) {
   }, 15_000).unref();
   server.on("close", () => { clearInterval(heartbeat); sockets.close(); });
   return {
+    close(ids, code = 4003) {
+      for (const id of ids) {
+        end(id, code);
+        if (code === 4003) {
+          const paired = boundWithTet.get(id);
+          if (paired) {
+            boundWithTet.delete(id);
+            for (const key of [...paired]) end(key, 4000);
+          }
+        }
+      }
+    },
     invalidate() {
-      for (const [id, pair] of pairs) {
+      for (const [id, pair] of [...pairs]) {
         if (!authorize(id)) end(id, 4003);
         else if (pair.host?.withTet && !authorize(id, null, pair.host.withTet)) end(id, 4000);
       }

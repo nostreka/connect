@@ -12,6 +12,7 @@ async function tabKey() {
 
 export async function device(token, signal, onEnd, onSuspend = onEnd) {
   let key = await tabKey();
+  const secrets = new Map();
   let session, expiry, suspended = false, ended = false;
   let revision = 1, verified = 0;
   async function post(action, bearer, keepalive = false) {
@@ -29,6 +30,7 @@ export async function device(token, signal, onEnd, onSuspend = onEnd) {
   function end() {
     if (ended || signal.aborted) return;
     ended = true;
+    secrets.clear();
     onEnd();
   }
   function suspend() {
@@ -39,6 +41,7 @@ export async function device(token, signal, onEnd, onSuspend = onEnd) {
     onSuspend();
     if (key && session.expires > Date.now()) void post("leave", token, true).catch(() => {});
     key = null;
+    secrets.clear();
   }
   function accept(value, bearer) {
     signal.throwIfAborted();
@@ -68,6 +71,7 @@ export async function device(token, signal, onEnd, onSuspend = onEnd) {
   signal.addEventListener("abort", () => {
     clearTimeout(expiry);
     frame.remove();
+    secrets.clear();
     if (session && key) void post("leave", token, true).catch(() => {});
   }, { once: true });
   signal.throwIfAborted();
@@ -122,10 +126,18 @@ export async function device(token, signal, onEnd, onSuspend = onEnd) {
       return pending;
     },
     async routes(status) {
-      return Promise.all(status.routes.map(async route => ({ ...route,
-        side: "device", origin: location.origin, stun: status.stun,
-        secret: await webSecret(key.privateKey, route.publicKey, route),
-      })));
+      const currentKey = key;
+      const activeIds = new Set(status.routes.map(route => route.id));
+      for (const id of secrets.keys()) if (!activeIds.has(id)) secrets.delete(id);
+      return Promise.all(status.routes.map(async route => {
+        const tag = `${currentKey.publicKey}:${route.publicKey}:${route.host}:${route.device}:${route.service}`;
+        let cached = secrets.get(route.id);
+        if (!cached || cached.tag !== tag) {
+          cached = { tag, secret: await webSecret(currentKey.privateKey, route.publicKey, route) };
+          if (key === currentKey && !suspended && !ended) secrets.set(route.id, cached);
+        }
+        return { ...route, side: "device", origin: location.origin, stun: status.stun, secret: cached.secret };
+      }));
     },
     logout() { void post("logout", token, true).catch(() => {}); },
   };

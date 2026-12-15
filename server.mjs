@@ -7,22 +7,28 @@ import { clerkIssuer, clerkVerifier, webOrigin } from "./clerk.mjs";
 import { digest, openStore, Rejected, requireThat, validId, snapshotLimit } from "./store.mjs";
 import { webSessions } from "./sessions.mjs";
 import { relay } from "./relay.mjs";
-import { portal } from "./portal.mjs";
+import { portal, prepareAsset, sendAsset } from "./portal.mjs";
 
+const indexHtml = readFileSync(new URL("./web/index.html", import.meta.url), "utf8");
 const assets = new Map([
-  ["/", ["index.html", "text/html; charset=utf-8"]],
-  ["/sign-in", ["index.html", "text/html; charset=utf-8"]],
   ["/login.js", ["login.js", "text/javascript; charset=utf-8"]],
   ["/connect.css", ["connect.css", "text/css; charset=utf-8"]],
   ["/nostreka.svg", ["nostreka.svg", "image/svg+xml"]],
   ["/nostreka-small.svg", ["nostreka-small.svg", "image/svg+xml"]],
   ["/SchibstedGrotesk-Variable.ttf", ["SchibstedGrotesk-Variable.ttf", "font/ttf"]],
-].map(([path, [file, type]]) => [path, { type, bytes: readFileSync(new URL("./web/" + file, import.meta.url)) }]));
+].map(([path, [file, type]]) => [path, prepareAsset(readFileSync(new URL("./web/" + file, import.meta.url)), type)]));
+
+const escapeAttr = s => s.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
 function reply(res, status, value) {
   if (res.destroyed || res.writableEnded) return;
-  res.writeHead(status, { "Content-Type": "application/json" });
-  res.end(value === undefined ? undefined : JSON.stringify(value));
+  if (value === undefined) {
+    res.writeHead(status, status === 204 ? undefined : { "Content-Length": 0 });
+    return res.end();
+  }
+  const body = Buffer.from(JSON.stringify(value));
+  res.writeHead(status, { "Content-Type": "application/json", "Content-Length": body.length });
+  res.end(body);
 }
 
 async function parseBody(req, max) {
@@ -53,30 +59,61 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
   const checkSession = verify ?? clerkVerifier({ issuer, origin, audience });
   const store = openStore(path, allowedAccount);
   const web = servePortal && webSessions(store);
+  const configJson = JSON.stringify({
+    issuer, publishableKey,
+    ...(servePortal && { portal: true }), ...(allowedAccount && { restricted: true }),
+  });
+  const configBytes = Buffer.from(configJson);
+  const configMeta = `<meta name="connect-config" content="${escapeAttr(configJson)}">`;
+  const signInPage = prepareAsset(indexHtml.replace("</head>", `    ${configMeta}\n  </head>`), "text/html; charset=utf-8");
+  const sessionPage = prepareAsset(
+    `<!doctype html><meta charset="utf-8">${configMeta}<script defer src="/login.js"></script>`,
+    "text/html; charset=utf-8",
+  );
   const waiting = new Map();
 
+  function removeWaiter(account, id, entry) {
+    const group = waiting.get(account);
+    if (group?.get(id) !== entry) return;
+    group.delete(id);
+    if (!group.size) waiting.delete(account);
+  }
+
   function wait(res, d, auth, revision) {
-    waiting.get(d.id)?.wake();
-    const wake = () => {
-      clearTimeout(timer);
-      waiting.delete(d.id);
-      if (res.destroyed || res.writableEnded) return;
-      try {
-        const value = store.dispatch(store.device(auth), "read", { revision });
-        reply(res, value ? 200 : 204, value);
-      } catch (error) {
-        reply(res, error instanceof Rejected ? error.status : 500);
-      }
+    waiting.get(d.account)?.get(d.id)?.wake();
+    const entry = {
+      wake(snapshot) {
+        clearTimeout(timer);
+        removeWaiter(d.account, d.id, entry);
+        if (res.destroyed || res.writableEnded) return;
+        try {
+          const current = store.device(auth);
+          requireThat(!current.expires && current.account && current.keyBox, 403);
+          const value = snapshot !== undefined
+            ? (snapshot && snapshot.revision !== revision
+                ? { ...snapshot, key: { sender: current.keySender, box: current.keyBox } }
+                : undefined)
+            : store.dispatch(current, "read", { revision });
+          reply(res, value ? 200 : 204, value);
+        } catch (error) {
+          reply(res, error instanceof Rejected ? error.status : 500);
+        }
+      },
     };
-    const timer = setTimeout(wake, 20_000);
-    waiting.set(d.id, { account: d.account, wake });
+    const timer = setTimeout(() => {
+      removeWaiter(d.account, d.id, entry);
+      reply(res, 204);
+    }, 20_000);
+    let group = waiting.get(d.account);
+    if (!group) waiting.set(d.account, group = new Map());
+    group.set(d.id, entry);
     res.on("close", () => {
       clearTimeout(timer);
-      if (waiting.get(d.id)?.wake === wake) waiting.delete(d.id);
+      removeWaiter(d.account, d.id, entry);
     });
   }
 
-  const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, async (req, res) => {
+  const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000, keepAliveTimeout: 65_000 }, async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -86,11 +123,15 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
       requireThat(req.headers.host === host, 421);
       if (req.method === "GET") {
         const path = req.url.split("?")[0];
-        if (servePortal && servePortal(path, res)) return;
-        if (path === "/config") return reply(res, 200, { issuer, publishableKey,
-          ...(servePortal && { portal: true }), ...(allowedAccount && { restricted: true }) });
+        if (servePortal && servePortal(path, req, res)) return;
+        if (path === "/config") {
+          res.writeHead(200, { "Content-Type": "application/json", "Content-Length": configBytes.length });
+          return res.end(configBytes);
+        }
         const refresh = servePortal && path === "/session";
-        const asset = assets.get(refresh || (servePortal && ["/login", "/web-access"].includes(path)) ? "/sign-in" : path);
+        const asset = refresh ? sessionPage
+          : (path === "/" || path === "/sign-in" || (servePortal && ["/login", "/web-access"].includes(path)))
+            ? signInPage : assets.get(path);
         requireThat(asset, 404);
         // A no-referrer policy would send Origin: null on the host form POST.
         if (asset.type.startsWith("text/html")) res.setHeader("Referrer-Policy", "strict-origin");
@@ -105,8 +146,7 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
           "form-action 'self' " + issuer + hostForms,
           "frame-src 'self' " + issuer + " https://challenges.cloudflare.com",
         ].join("; "));
-        res.writeHead(200, { "Content-Type": asset.type });
-        return res.end(asset.bytes);
+        return sendAsset(req, res, asset);
       }
 
       requireThat(req.method === "POST" && /^\/v1\/[a-z]+$/.test(req.url), 404);
@@ -116,8 +156,9 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
       const sessionAction = browser || ["identify", "hosts", "open", "check"].includes(action);
       requireThat(token && (sessionAction || validId(token)), 401);
       const large = ["start", "write", "remove", "approve", "recovery", "recover"].includes(action);
-      // Reject unauthenticated uploads before allocating a snapshot-sized buffer.
-      if (large) store.device(digest(token));
+      const auth = sessionAction ? null : digest(token);
+      // Reject unauthenticated device requests before reading and parsing the body.
+      if (!sessionAction && action !== "link") store.device(auth);
       const body = await parseBody(req, large ? snapshotLimit + 512 * 1024 : 70 * 1024);
       if (sessionAction) {
         requireThat(req.headers.origin === origin, 403);
@@ -139,11 +180,12 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
           if (resume) requireThat(body.session === identity.session, 403);
           requireThat(action === "logout" ? fields === 0 : fields === (resume ? 2 : 1) && typeof body.publicKey === "string");
           if (action === "web" || action === "renew") {
-            return reply(res, 200, { ...web.open(identity, body.publicKey, action === "renew"), stun });
+            const opened = web.open(identity, body.publicKey, action === "renew");
+            ensureSweep();
+            return reply(res, 200, { ...opened, stun });
           }
-          if (action === "logout") web.logout(identity);
-          else web.release(identity, body.publicKey);
-          tunnel.invalidate();
+          const dropped = action === "logout" ? web.logout(identity) : web.release(identity, body.publicKey);
+          if (dropped.length) tunnel.close(dropped, 4003);
           return reply(res, 204);
         }
         if (action === "hosts") return reply(res, 200, { hosts: store.hosts(account) });
@@ -156,7 +198,6 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
         store.identify(body.id, account);
         return reply(res, 204);
       }
-      const auth = digest(token);
       const now = Date.now();
       if (action === "link") return reply(res, 201, store.link(auth, body, now));
       const d = store.device(auth, now);
@@ -170,10 +211,17 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
           if (device.operator) device.online = result.routes.some(r => r.host === device.id && tunnel.online(r.id));
         }
       }
-      if (["remove", "revoke", "recover"].includes(action)) tunnel.invalidate();
+      if (action === "revoke") {
+        const dropped = web ? web.revokeSource(body.id) : [];
+        tunnel.close([body.id, ...dropped], 4003);
+      } else if (action === "remove" || action === "recover") tunnel.invalidate();
       if (action === "read" && !result && body.wait === true) return wait(res, d, auth, body.revision);
-      if (["write", "approve", "remove", "grant", "revoke", "retire", "recover", "recovery"].includes(action)) {
-        for (const w of waiting.values()) if (w.account === d.account) w.wake();
+      if (["write", "approve", "remove", "recover", "recovery"].includes(action)) {
+        const group = waiting.get(d.account);
+        if (group?.size) {
+          const snapshot = store.readSnapshot(d.account);
+          for (const w of [...group.values()]) w.wake(snapshot);
+        }
       }
       reply(res, result ? 200 : 204, result);
     } catch (error) {
@@ -183,11 +231,19 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
     }
   });
   const tunnel = relay(server, origin, web?.authorize ?? store.authorize);
-  if (web) {
-    const timer = setInterval(() => { if (web.sweep()) tunnel.invalidate(); }, 500).unref();
-    server.once("close", () => clearInterval(timer));
+  let sweepTimer = null;
+  function ensureSweep() {
+    if (!web || sweepTimer || !web.hasActive()) return;
+    sweepTimer = setInterval(() => {
+      const dropped = web.sweep();
+      if (dropped.length) tunnel.close(dropped, 4003);
+      if (!web.hasActive()) { clearInterval(sweepTimer); sweepTimer = null; }
+    }, 500).unref();
   }
-  server.once("close", () => store.close());
+  server.once("close", () => {
+    if (sweepTimer) clearInterval(sweepTimer);
+    store.close();
+  });
   return server;
 }
 

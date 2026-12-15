@@ -29,7 +29,16 @@ export function clerkIssuer(publishableKey) {
 export function clerkVerifier({ issuer, origin, audience }, keys = createRemoteJWKSet(
   new URL("/.well-known/jwks.json", issuer), { timeoutDuration: 5000 }
 )) {
+  const verified = new Map();
   return async function verify(jwt, web = false) {
+    if (typeof jwt !== "string") throw new Error("Invalid Clerk session.");
+    const now = Date.now();
+    const key = createHash("sha256").update(jwt).digest("base64url");
+    const cached = verified.get(key);
+    if (cached) {
+      if (cached.expires > now) return web ? { ...cached } : cached.account;
+      verified.delete(key);
+    }
     const { payload } = await jwtVerify(jwt, keys, {
       issuer, algorithms: ["RS256"], ...(audience ? { audience } : {}),
       requiredClaims: ["sub", "sid", "exp", "iat", "nbf", "azp"],
@@ -41,8 +50,16 @@ export function clerkVerifier({ issuer, origin, audience }, keys = createRemoteJ
       throw new Error("Invalid Clerk session.");
     }
     const account = createHash("sha256").update(issuer + "\0" + payload.sub).digest("base64url");
-    if (!web) return account;
     const session = createHash("sha256").update(account + "\0" + payload.sid).digest("base64url");
-    return { account, session, expires: Math.min(payload.exp, payload.iat + 300) * 1000 };
+    const expires = Math.min(payload.exp, payload.iat + 300) * 1000;
+    if (expires > now) {
+      if (verified.size >= 1024) {
+        for (const [k, entry] of verified) if (entry.expires <= now) verified.delete(k);
+        if (verified.size >= 1024) verified.delete(verified.keys().next().value);
+      }
+      verified.set(key, { account, session, expires });
+    }
+    if (!web) return account;
+    return { account, session, expires };
   };
 }

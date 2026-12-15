@@ -15,8 +15,16 @@ export function requireThat(condition, status = 400) {
 }
 
 export const digest = value => createHash("sha256").update(value).digest("base64url");
-const encoded = (v, min, max) => typeof v === "string" && v.length >= min &&
-  v.length <= max && /^[\w-]+$/.test(v) && Buffer.from(v, "base64url").toString("base64url") === v;
+const encoded = (v, min, max) => {
+  if (typeof v !== "string") return false;
+  const len = v.length;
+  if (len < min || len > max) return false;
+  const rem = len & 3;
+  if (rem === 1) return false;
+  if (rem === 2 && !"AQgw".includes(v[len - 1])) return false;
+  if (rem === 3 && !"AEIMQUYcgkosw048".includes(v[len - 1])) return false;
+  return /^[\w-]+$/.test(v);
+};
 export const validId = v => encoded(v, 43, 43);
 const validKeyBox = v => encoded(v, 80, 512);
 export const snapshotLimit = 16 * 1024 * 1024;
@@ -49,7 +57,11 @@ export function openStore(path, allowedAccount) {
   db.exec(`
     PRAGMA foreign_keys = ON;
     PRAGMA journal_mode = WAL;
-    PRAGMA secure_delete = ON;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA secure_delete = FAST;
+    PRAGMA busy_timeout = 5000;
+    PRAGMA temp_store = MEMORY;
+    PRAGMA mmap_size = 67108864;
     CREATE TABLE IF NOT EXISTS accounts (
       id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0,
       epoch INTEGER NOT NULL DEFAULT 0, box TEXT
@@ -83,8 +95,23 @@ export function openStore(path, allowedAccount) {
       proof TEXT NOT NULL, publicKey TEXT NOT NULL, box TEXT NOT NULL, keyBox TEXT NOT NULL,
       keySender TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0, retry INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS ended_sessions (
+      session TEXT PRIMARY KEY, until INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS routes_device ON routes(device);
+    CREATE INDEX IF NOT EXISTS routes_issuer ON routes(issuer);
+    CREATE INDEX IF NOT EXISTS deliveries_recipient ON deliveries(recipient, expires);
+    CREATE INDEX IF NOT EXISTS deliveries_sender ON deliveries(sender);
+    CREATE INDEX IF NOT EXISTS deliveries_expires ON deliveries(expires);
+    CREATE INDEX IF NOT EXISTS recoveries_device ON recoveries(device);
+    CREATE INDEX IF NOT EXISTS ended_sessions_until ON ended_sessions(until);
   `);
-  const statement = sql => db.prepare(sql);
+  const cache = new Map();
+  const statement = sql => {
+    let stmt = cache.get(sql);
+    if (!stmt) cache.set(sql, stmt = db.prepare(sql));
+    return stmt;
+  };
   const fields = statement("PRAGMA table_info(devices)").all().map(row => row.name);
   if (!fields.includes("services")) db.exec(`ALTER TABLE devices ADD COLUMN services TEXT NOT NULL DEFAULT '[]'`);
   if (!fields.includes("web")) db.exec("ALTER TABLE devices ADD COLUMN web INTEGER NOT NULL DEFAULT 0");
@@ -121,21 +148,23 @@ export function openStore(path, allowedAccount) {
     const id = deviceId(publicKey);
     requireThat(typeof name === "string" && name.trim() === name && name.length >= 1 &&
       name.length <= 60 && !/[\p{Cc}\p{Cf}]/u.test(name));
-    statement("DELETE FROM devices WHERE expires <= ?").run(now);
-    statement("DELETE FROM deliveries WHERE expires <= ?").run(now);
-    const previous = find(id);
-    if (previous) {
-      requireThat(previous.auth === auth && previous.expires && previous.name === name &&
-        !!previous.operator === operator && previous.webOrigin === (webOrigin ?? null) &&
-        !!previous.web === web && previous.services === published, 409);
-      return { id, expires: previous.expires };
-    }
-    requireThat(statement("SELECT COUNT(*) AS n FROM devices WHERE expires IS NOT NULL").get().n < 1000, 429);
-    const expires = now + linkTTL;
-    requireThat(statement(`INSERT OR IGNORE INTO devices(id,auth,publicKey,name,expires,operator,webOrigin,web,services)
-      VALUES (?,?,?,?,?,?,?,?,?)`).run(id, auth, publicKey, name, expires, Number(operator), webOrigin ?? null,
-        Number(web), published).changes, 409);
-    return { id, expires };
+    return transaction(() => {
+      statement("DELETE FROM devices WHERE expires <= ?").run(now);
+      statement("DELETE FROM deliveries WHERE expires <= ?").run(now);
+      const previous = find(id);
+      if (previous) {
+        requireThat(previous.auth === auth && previous.expires && previous.name === name &&
+          !!previous.operator === operator && previous.webOrigin === (webOrigin ?? null) &&
+          !!previous.web === web && previous.services === published, 409);
+        return { id, expires: previous.expires };
+      }
+      requireThat(statement("SELECT COUNT(*) AS n FROM devices WHERE expires IS NOT NULL").get().n < 1000, 429);
+      const expires = now + linkTTL;
+      requireThat(statement(`INSERT OR IGNORE INTO devices(id,auth,publicKey,name,expires,operator,webOrigin,web,services)
+        VALUES (?,?,?,?,?,?,?,?,?)`).run(id, auth, publicKey, name, expires, Number(operator), webOrigin ?? null,
+          Number(web), published).changes, 409);
+      return { id, expires };
+    });
   }
 
   function hosts(account) {
@@ -146,14 +175,23 @@ export function openStore(path, allowedAccount) {
     `).all(account).filter(row => validHostOrigin(row.webOrigin));
   }
 
+  function host(account, id) {
+    const row = statement(`
+      SELECT id,name,webOrigin FROM devices
+      WHERE id = ? AND account = ? AND operator = 1 AND expires IS NULL AND (manager = 1 OR approvedBy IS NOT NULL)
+        AND webOrigin IS NOT NULL
+    `).get(id, account);
+    return row && validHostOrigin(row.webOrigin) ? row : undefined;
+  }
+
   function open(account, id, now = Date.now()) {
-    const host = hosts(account).find(row => row.id === id);
-    requireThat(host, 404);
+    const target = host(account, id);
+    requireThat(target, 404);
     for (const [hash, entry] of tickets) if (entry.expires <= now) tickets.delete(hash);
     requireThat(tickets.size < 1000, 429);
     const ticket = randomBytes(32).toString("base64url");
-    tickets.set(digest(ticket), { account, id, webOrigin: host.webOrigin, expires: now + 60_000 });
-    return { ticket, webOrigin: host.webOrigin };
+    tickets.set(digest(ticket), { account, id, webOrigin: target.webOrigin, expires: now + 60_000 });
+    return { ticket, webOrigin: target.webOrigin };
   }
 
   function redeem(d, body, now) {
@@ -162,7 +200,7 @@ export function openStore(path, allowedAccount) {
     const hash = digest(ticket);
     const entry = tickets.get(hash);
     requireThat(entry && entry.expires > now && entry.id === d.id && entry.account === d.account &&
-      entry.webOrigin === webOrigin && hosts(d.account).some(row => row.id === d.id && row.webOrigin === webOrigin), 403);
+      entry.webOrigin === webOrigin && host(d.account, d.id)?.webOrigin === webOrigin, 403);
     tickets.delete(hash);
     return { accountId: d.account };
   }
@@ -173,7 +211,8 @@ export function openStore(path, allowedAccount) {
     requireThat(device?.expires > now, 410);
     requireThat(!device.account || device.account === account, 409);
     if (device.account) return;
-    requireThat(roster(account, now).length < maxDevices, 429);
+    const active = statement("SELECT COUNT(*) AS n FROM devices WHERE account = ? AND (expires IS NULL OR expires > ?)").get(account, now).n;
+    requireThat(active < maxDevices, 429);
     statement("UPDATE devices SET account = ? WHERE id = ?").run(account, id);
   }
 
@@ -200,6 +239,39 @@ export function openStore(path, allowedAccount) {
         AND h.expires IS NULL AND d.expires IS NULL AND m.expires IS NULL
         AND r.pending=0 AND r.service IN ('host','tet') ORDER BY r.rowid
     `).all(account);
+  }
+
+  function hasWebGrant(source, account, hostId, service) {
+    return !!statement(`
+      SELECT 1 FROM routes r
+      JOIN devices h ON h.id=r.host JOIN devices d ON d.id=r.device
+      JOIN devices m ON m.id=r.issuer
+      WHERE r.id=? AND r.host=? AND r.service=? AND r.pending=0 AND r.service IN ('host','tet')
+        AND h.account=? AND d.account=h.account AND m.account=h.account
+        AND h.operator=1 AND h.approvedBy=m.id AND m.manager=1 AND d.web=1
+        AND h.expires IS NULL AND d.expires IS NULL AND m.expires IS NULL
+        AND (? IS NULL OR h.account=?)
+    `).get(source, hostId, service, account, allowedAccount ?? null, allowedAccount ?? null);
+  }
+
+  function readSnapshot(account) {
+    return statement("SELECT revision,epoch,box FROM accounts WHERE id=?").get(account);
+  }
+
+  function loadEndedSessions(now = Date.now()) {
+    statement("DELETE FROM ended_sessions WHERE until <= ?").run(now);
+    return statement("SELECT session, until FROM ended_sessions WHERE until > ?").all(now);
+  }
+
+  function endSession(session, until, now = Date.now()) {
+    transaction(() => {
+      statement("DELETE FROM ended_sessions WHERE until <= ?").run(now);
+      statement("INSERT OR REPLACE INTO ended_sessions(session, until) VALUES (?, ?)").run(session, until);
+    });
+  }
+
+  function pruneEndedSessions(now = Date.now()) {
+    statement("DELETE FROM ended_sessions WHERE until <= ?").run(now);
   }
 
   function authorize(id, hash, withTet, webHost, nativeOnly = false) {
@@ -446,7 +518,10 @@ export function openStore(path, allowedAccount) {
     if (action === "grant") return addRoute(d, body);
     if (action === "revoke" || action === "retire") {
       requireThat(validId(body.id));
-      const route = routes(d).find(r => r.id === body.id);
+      const route = statement(`
+        SELECT r.id,r.host,r.device,r.pending FROM routes r JOIN devices h ON h.id=r.host
+        WHERE r.id=? AND h.account=? AND (? OR r.host=? OR r.device=?)
+      `).get(body.id, d.account, d.manager, d.id, d.id);
       requireThat(route, 404);
       if (action === "retire") {
         requireThat(route.host === d.id && route.pending, 403);
@@ -477,5 +552,8 @@ export function openStore(path, allowedAccount) {
       WHERE id=? AND revision=?`).run(box, d.account, revision).changes, 409);
   }
 
-  return { link, identify, checkWeb, webGrants, hosts, open, device, dispatch, authorize, close: () => db.close() };
+  return {
+    link, identify, checkWeb, webGrants, hasWebGrant, hosts, open, device, dispatch, authorize,
+    readSnapshot, loadEndedSessions, endSession, pruneEndedSessions, close: () => db.close(),
+  };
 }
