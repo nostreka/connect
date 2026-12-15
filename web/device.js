@@ -20,7 +20,7 @@ export async function device(token, signal, onEnd, onSuspend = onEnd) {
     if (action === "web" && session) body.session = session.session;
     const timeout = extra?.wait ? 30000 : 15000;
     const signals = [signal, AbortSignal.timeout(timeout), ...(requestSignal ? [requestSignal] : [])];
-    const response = await fetch("/v1/" + action, {
+    const response = await fetch((action === "attach" ? "/v2/" : "/v1/") + action, {
       method: "POST", cache: "no-store", credentials: "omit", redirect: "error", keepalive,
       signal: keepalive ? undefined : AbortSignal.any(signals),
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + bearer },
@@ -134,6 +134,8 @@ export async function device(token, signal, onEnd, onSuspend = onEnd) {
   let pending = Promise.resolve();
   return {
     id: initial.account,
+    get session() { return session.session; },
+    attach: () => post("attach", token),
     get expires() { return session.expires; },
     suspend,
     status(wait = false) {

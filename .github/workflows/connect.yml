@@ -17,9 +17,11 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: npm ci --ignore-scripts
-      - run: npm test
-      - run: for file in *.mjs web/*.js; do node --check "$file"; done
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: node --test test/*.test.mjs
+      - run: for file in test/*.mjs web/*.js; do node --check "$file"; done
       - run: docker build --tag connect:test .
       - name: Smoke test the standalone image
         run: bash .github/smoke.sh connect:test
