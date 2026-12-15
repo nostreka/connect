@@ -230,7 +230,7 @@ impl Port {
 pub enum Session {
     Control {
         account: String,
-        events: watch::Receiver<String>,
+        events: Option<watch::Receiver<String>>,
     },
     Data {
         account: String,
@@ -351,7 +351,9 @@ async fn serve(
 ) -> u16 {
     let (mut writer, mut reader) = socket.split();
     let mut events = match &mut session {
-        Session::Control { events, .. } => Some(events.clone()),
+        // Move the subscription to the send loop. Cloning it would charge
+        // every control connection twice against the account's poll limit.
+        Session::Control { events, .. } => events.take(),
         _ => None,
     };
     let mut incoming = Rate::new(256);

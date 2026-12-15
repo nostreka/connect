@@ -346,7 +346,10 @@ impl State {
         if hosting {
             room.update_watches();
         }
-        Ok(Session::Control { account, events })
+        Ok(Session::Control {
+            account,
+            events: Some(events),
+        })
     }
 
     pub fn control(&mut self, account: &str, id: u64, v: &Value) -> Result<()> {
