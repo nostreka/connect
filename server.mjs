@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync } from "node:fs";
 import { resolve, join } from "node:path";
@@ -58,7 +59,67 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
   const host = new URL(webOrigin(origin)).host;
   const checkSession = verify ?? clerkVerifier({ issuer, origin, audience });
   const store = openStore(path, allowedAccount);
-  const web = servePortal && webSessions(store);
+  const boot = randomBytes(6).toString("base64url");
+  let seq = 0;
+  const statusVersions = new Map(), webVersions = new Map();
+  const waiting = new Map(), statusWaiters = new Map(), webWaiters = new Map();
+
+  function versionOf(map, account) {
+    let v = map.get(account);
+    if (!v) map.set(account, v = boot + "." + ++seq);
+    return v;
+  }
+
+  function removeFrom(waitMap, account, id, entry) {
+    const group = waitMap.get(account);
+    if (group?.get(id) !== entry) return;
+    group.delete(id);
+    if (!group.size) waitMap.delete(account);
+  }
+
+  function registerWaiter(waitMap, account, id, res, delayMs, onWake) {
+    waitMap.get(account)?.get(id)?.cancel();
+    const entry = {
+      wake(arg) {
+        clearTimeout(timer);
+        removeFrom(waitMap, account, id, entry);
+        if (res.destroyed || res.writableEnded) return;
+        onWake(arg);
+      },
+      cancel() {
+        clearTimeout(timer);
+        removeFrom(waitMap, account, id, entry);
+        reply(res, 204);
+      },
+    };
+    const timer = setTimeout(() => entry.cancel(), delayMs);
+    let group = waitMap.get(account);
+    if (!group) waitMap.set(account, group = new Map());
+    group.set(id, entry);
+    res.on("close", () => {
+      clearTimeout(timer);
+      removeFrom(waitMap, account, id, entry);
+    });
+  }
+
+  function bumpStatus(account) {
+    if (!account) return;
+    statusVersions.set(account, boot + "." + ++seq);
+    const group = statusWaiters.get(account);
+    if (group?.size) for (const w of [...group.values()]) w.wake();
+  }
+
+  function bumpWeb(account, endedSession) {
+    if (!account) return;
+    webVersions.set(account, boot + "." + ++seq);
+    const group = webWaiters.get(account);
+    if (group?.size) for (const w of [...group.values()]) w.wake(endedSession);
+  }
+
+  const web = servePortal && webSessions(store, (account, endedSession) => {
+    bumpStatus(account);
+    if (endedSession) bumpWeb(account, endedSession);
+  });
   const configJson = JSON.stringify({
     issuer, publishableKey,
     ...(servePortal && { portal: true }), ...(allowedAccount && { restricted: true }),
@@ -70,46 +131,59 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
     `<!doctype html><meta charset="utf-8">${configMeta}<script defer src="/login.js"></script>`,
     "text/html; charset=utf-8",
   );
-  const waiting = new Map();
 
-  function removeWaiter(account, id, entry) {
-    const group = waiting.get(account);
-    if (group?.get(id) !== entry) return;
-    group.delete(id);
-    if (!group.size) waiting.delete(account);
+  function buildStatus(d, now = Date.now()) {
+    const result = store.dispatch(d, "status", {}, now);
+    if (result.routes) {
+      result.stun = stun;
+      if (web && d.operator) result.webSessions = web.forOperator(d.id, d.account, result.routes);
+      for (const device of result.devices) {
+        if (device.operator) device.online = result.routes.some(r => r.host === device.id && tunnel.online(r.id));
+      }
+      result.version = versionOf(statusVersions, d.account);
+    }
+    return result;
   }
 
   function wait(res, d, auth, revision) {
-    waiting.get(d.account)?.get(d.id)?.wake();
-    const entry = {
-      wake(snapshot) {
-        clearTimeout(timer);
-        removeWaiter(d.account, d.id, entry);
-        if (res.destroyed || res.writableEnded) return;
-        try {
-          const current = store.device(auth);
-          requireThat(!current.expires && current.account && current.keyBox, 403);
-          const value = snapshot !== undefined
-            ? (snapshot && snapshot.revision !== revision
-                ? { ...snapshot, key: { sender: current.keySender, box: current.keyBox } }
-                : undefined)
-            : store.dispatch(current, "read", { revision });
-          reply(res, value ? 200 : 204, value);
-        } catch (error) {
-          reply(res, error instanceof Rejected ? error.status : 500);
-        }
-      },
-    };
-    const timer = setTimeout(() => {
-      removeWaiter(d.account, d.id, entry);
-      reply(res, 204);
-    }, 20_000);
-    let group = waiting.get(d.account);
-    if (!group) waiting.set(d.account, group = new Map());
-    group.set(d.id, entry);
-    res.on("close", () => {
-      clearTimeout(timer);
-      removeWaiter(d.account, d.id, entry);
+    registerWaiter(waiting, d.account, d.id, res, 20_000, snapshot => {
+      try {
+        const current = store.device(auth);
+        requireThat(!current.expires && current.account && current.keyBox, 403);
+        const value = snapshot !== undefined
+          ? (snapshot && snapshot.revision !== revision
+              ? { ...snapshot, key: { sender: current.keySender, box: current.keyBox } }
+              : undefined)
+          : store.dispatch(current, "read", { revision });
+        reply(res, value ? 200 : 204, value);
+      } catch (error) {
+        reply(res, error instanceof Rejected ? error.status : 500);
+      }
+    });
+  }
+
+  function waitStatus(res, d, auth) {
+    registerWaiter(statusWaiters, d.account, d.id, res, 20_000, () => {
+      try {
+        const current = store.device(auth);
+        if (web && current.web && !current.expires) throw new Rejected(401);
+        reply(res, 200, buildStatus(current));
+      } catch (error) {
+        reply(res, error instanceof Rejected ? error.status : 500);
+      }
+    });
+  }
+
+  function waitWeb(res, identity, publicKey, holdMs) {
+    registerWaiter(webWaiters, identity.account, digest(publicKey), res, holdMs, endedSession => {
+      if (endedSession && endedSession === identity.session) return reply(res, 401);
+      try {
+        const opened = web.open(identity, publicKey, true);
+        ensureSweep();
+        reply(res, 200, { ...opened, stun, version: versionOf(webVersions, identity.account) });
+      } catch (error) {
+        reply(res, error instanceof Rejected ? error.status : 500);
+      }
     });
   }
 
@@ -178,11 +252,23 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
           requireThat(validId(identity.session) && Number.isSafeInteger(identity.expires) && identity.expires > Date.now(), 401);
           const resume = action === "web" && fields === 2;
           if (resume) requireThat(body.session === identity.session, 403);
-          requireThat(action === "logout" ? fields === 0 : fields === (resume ? 2 : 1) && typeof body.publicKey === "string");
+          const validRenew = action === "renew" &&
+            Object.keys(body).every(k => k === "publicKey" || k === "version" || k === "wait") &&
+            typeof body.publicKey === "string" &&
+            (body.version === undefined || (typeof body.version === "string" && body.version.length <= 40)) &&
+            (body.wait === undefined || typeof body.wait === "boolean");
+          requireThat(action === "logout" ? fields === 0
+            : action === "renew" ? validRenew
+            : fields === (resume ? 2 : 1) && typeof body.publicKey === "string");
           if (action === "web" || action === "renew") {
             const opened = web.open(identity, body.publicKey, action === "renew");
             ensureSweep();
-            return reply(res, 200, { ...opened, stun });
+            const currentVersion = versionOf(webVersions, account);
+            if (action === "renew" && body.wait === true && body.version === currentVersion) {
+              const hold = Math.min(20_000, Math.max(0, identity.expires - Date.now() - 25_000));
+              if (hold >= 500) return waitWeb(res, identity, body.publicKey, hold);
+            }
+            return reply(res, 200, { ...opened, stun, version: currentVersion });
           }
           const dropped = action === "logout" ? web.logout(identity) : web.release(identity, body.publicKey);
           if (dropped.length) tunnel.close(dropped, 4003);
@@ -196,6 +282,7 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
           return reply(res, 204);
         }
         store.identify(body.id, account);
+        bumpStatus(account);
         return reply(res, 204);
       }
       const now = Date.now();
@@ -203,14 +290,15 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
       const d = store.device(auth, now);
       // Older portals must clear the view instead of reconnecting with a persistent device bearer.
       if (web && d.web && !d.expires) throw new Rejected(401);
-      const result = store.dispatch(d, action, body, now);
-      if (action === "status" && result.routes) {
-        result.stun = stun;
-        if (web && d.operator) result.webSessions = web.forOperator(d.id, d.account, result.routes);
-        for (const device of result.devices) {
-          if (device.operator) device.online = result.routes.some(r => r.host === device.id && tunnel.online(r.id));
+      if (action === "status") {
+        requireThat(body.version === undefined || (typeof body.version === "string" && body.version.length <= 40));
+        requireThat(body.wait === undefined || typeof body.wait === "boolean");
+        if (body.wait === true && d.account && !d.expires && body.version === versionOf(statusVersions, d.account)) {
+          return waitStatus(res, d, auth);
         }
+        return reply(res, 200, buildStatus(d, now));
       }
+      const result = store.dispatch(d, action, body, now);
       if (action === "revoke") {
         const dropped = web ? web.revokeSource(body.id) : [];
         tunnel.close([body.id, ...dropped], 4003);
@@ -223,6 +311,10 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
           for (const w of [...group.values()]) w.wake(snapshot);
         }
       }
+      if (["start", "approve", "remove", "cancel", "grant", "revoke", "retire", "accept", "recovery", "recover"].includes(action)) {
+        bumpStatus(d.account);
+      }
+      if (["approve", "remove", "grant", "revoke", "recover"].includes(action)) bumpWeb(d.account);
       reply(res, result ? 200 : 204, result);
     } catch (error) {
       // Neither Clerk tokens, device keys nor request data belong in logs.
@@ -242,6 +334,9 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
   }
   server.once("close", () => {
     if (sweepTimer) clearInterval(sweepTimer);
+    for (const map of [waiting, statusWaiters, webWaiters]) {
+      for (const group of [...map.values()]) for (const w of [...group.values()]) w.cancel();
+    }
     store.close();
   });
   return server;

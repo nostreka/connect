@@ -491,3 +491,90 @@ test("targeted revocation closes bound relays and persisted logouts survive rest
   const web2 = webSessions(store2);
   assert.throws(() => web2.open(identity, createECDH("prime256v1").generateKeys("base64url")), { status: 401 });
 });
+
+// Catches regressions where status/renew long-polls fail to wake promptly on web session open, grant revoke or logout.
+test("status and renew long-polls wake immediately on web session changes, revocations and logout", { timeout: 5000 }, async t => {
+  const aiDir = mkdtempSync(join(tmpdir(), "connect-h1-"));
+  t.after(() => rmSync(aiDir, { recursive: true, force: true }));
+  for (const dir of ["client/view", "web/page", "shared", "overlay/src/zen/urlbar"]) {
+    mkdirSync(join(aiDir, dir), { recursive: true });
+  }
+  for (const [rel, body] of [
+    ["client/view/app.js", "export {};"], ["client/view/ui.js", "export {};"],
+    ["client/view/view.css", ""], ["client/view/preview.html", "<!doctype html>"],
+    ["client/view/tet-small.svg", "<svg/>"], ["web/page/web.js", "export {};"],
+    ["web/page/web.css", ""], ["web/page/bridge.js", "export {};"], ["web/page/portal.js", "export {};"],
+    ["web/page/index.html", '<!doctype html><head><meta name="connect-api" content="2"></head><body>Opening the host…</body>'],
+    ["shared/transport.mjs", "export {};"], ["overlay/src/zen/urlbar/NostrekaConnect.sys.mjs", "export {};"],
+  ]) writeFileSync(join(aiDir, rel), body);
+
+  const publishableKey = "pk_test_" + Buffer.from("issuer.example.org$").toString("base64url");
+  const account = digest("member"), sessionId = opaque();
+  const verify = (tok, web) => web ? { account: digest(tok), session: sessionId, expires: Date.now() + 120_000 } : digest(tok);
+  const server = createConnect({ path: ":memory:", origin: "http://127.0.0.1", publishableKey, aiDir }, verify);
+  t.after(() => server.close());
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const post = (action, token, data) => new Promise((resolve, reject) => {
+    const body = JSON.stringify(data);
+    const req = request("http://127.0.0.1", {
+      port: server.address().port, method: "POST", path: "/v1/" + action,
+      headers: { Host: "127.0.0.1", Origin: "http://127.0.0.1", Authorization: "Bearer " + token,
+        "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+    }, res => {
+      const chunks = [];
+      res.on("data", c => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, body: chunks.length ? JSON.parse(Buffer.concat(chunks)) : null }));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+
+  const ownerTok = opaque(), ownerPub = createECDH("prime256v1").generateKeys("base64url");
+  const { body: { id: ownerId } } = await post("link", ownerTok, { name: "Owner", publicKey: ownerPub });
+  await post("identify", "member", { id: ownerId });
+  await post("start", ownerTok, {});
+  const hostTok = opaque(), hostPub = createECDH("prime256v1").generateKeys("base64url");
+  const { body: { id: hostId } } = await post("link", hostTok, { name: "Host", publicKey: hostPub, operator: true, services: ["host"] });
+  await post("identify", "member", { id: hostId });
+  await post("approve", ownerTok, { id: hostId, trustOperator: true });
+  const webTok = opaque(), webPub = createECDH("prime256v1").generateKeys("base64url");
+  const { body: { id: webId } } = await post("link", webTok, { name: "Web", publicKey: webPub, web: true });
+  await post("identify", "member", { id: webId });
+  const grantId = opaque();
+  await post("approve", ownerTok, {
+    id: webId,
+    routes: [{ id: grantId, host: hostId, device: webId, service: "host", hostAuth: opaque(), deviceAuth: opaque(), hostBox: opaque(96), deviceBox: opaque(96) }],
+  });
+
+  const initial = await post("status", hostTok, {});
+  assert.equal(initial.status, 200);
+  assert.equal(typeof initial.body.version, "string");
+  assert.equal(initial.body.webSessions.length, 0);
+
+  // Operator long-polls status; opening a web tab must wake it immediately with the new webSession.
+  const waitingStatus = post("status", hostTok, { version: initial.body.version, wait: true });
+  await new Promise(r => setTimeout(r, 20));
+  const tabPub = createECDH("prime256v1").generateKeys("base64url");
+  const opened = await post("web", "member", { publicKey: tabPub });
+  assert.equal(opened.status, 200);
+  assert.equal(typeof opened.body.version, "string");
+  const woke = await waitingStatus;
+  assert.equal(woke.status, 200);
+  assert.notEqual(woke.body.version, initial.body.version);
+  assert.equal(woke.body.webSessions.length, 1);
+
+  // Web tab long-polls renew; revoking the grant must wake it immediately with empty routes.
+  const waitingRenew = post("renew", "member", { publicKey: tabPub, version: opened.body.version, wait: true });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal((await post("revoke", ownerTok, { id: grantId })).status, 204);
+  const wokeRenew = await waitingRenew;
+  assert.equal(wokeRenew.status, 200);
+  assert.deepEqual(wokeRenew.body.routes, []);
+
+  // Logout must immediately wake a waiting renew with 401.
+  const waitingLogout = post("renew", "member", { publicKey: tabPub, version: wokeRenew.body.version, wait: true });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal((await post("logout", "member", {})).status, 204);
+  assert.equal((await waitingLogout).status, 401);
+});

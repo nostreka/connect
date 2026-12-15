@@ -6,7 +6,7 @@ const random = () => randomBytes(32).toString("base64url");
 
 // An authenticated tab can borrow an existing web grant, never create a
 // device. Only the two endpoints have the ECDH keys for the tab's channels.
-export function webSessions(store) {
+export function webSessions(store, onChange) {
   const tabs = new Map(), byAccount = new Map();
   const routes = new Map(), byHost = new Map(), bySource = new Map();
   const ended = new Map();
@@ -39,23 +39,36 @@ export function webSessions(store) {
   }
 
   function sweep(now = Date.now()) {
-    const dropped = [];
-    for (const tab of [...tabs.values()]) if (tab.expires <= now) remove(tab, dropped);
+    const dropped = [], changed = new Set();
+    for (const tab of [...tabs.values()]) {
+      if (tab.expires <= now) {
+        changed.add(tab.account);
+        remove(tab, dropped);
+      }
+    }
     let pruned = false;
     for (const [id, until] of ended) {
       if (until <= now) { ended.delete(id); pruned = true; }
     }
     if (pruned) store.pruneEndedSessions?.(now);
+    for (const account of changed) onChange?.(account);
     return dropped;
   }
 
-  function logout({ session }) {
+  function logout({ account, session }) {
     const now = Date.now(), until = now + 305_000;
     const dropped = sweep(now);
     // Refuse a late refresh with the same signed session after sign-out.
     ended.set(session, until);
     store.endSession?.(session, until, now);
-    for (const tab of [...tabs.values()]) if (tab.session === session) remove(tab, dropped);
+    const changed = new Set(account ? [account] : []);
+    for (const tab of [...tabs.values()]) {
+      if (tab.session === session) {
+        changed.add(tab.account);
+        remove(tab, dropped);
+      }
+    }
+    for (const acct of changed) onChange?.(acct, session);
     return dropped;
   }
 
@@ -80,18 +93,22 @@ export function webSessions(store) {
     let { id, tab } = resolveTab(publicKey);
     // A delayed renewal must not create another channel after expiry or leave.
     if (renew) requireThat(tab && tab.expires > now, 401);
-    if (tab) requireThat(tab.account === account && tab.session === session && tab.expires > now, 403);
-    else {
+    let changed = false;
+    if (tab) {
+      requireThat(tab.account === account && tab.session === session && tab.expires > now, 403);
+      if (expires > tab.expires) changed = true;
+    } else {
       requireThat(tabs.size < 1000 && (byAccount.get(account)?.size ?? 0) < 32, 429);
       tab = { id, account, session, publicKey, routes: new Map() };
       tabs.set(id, tab);
       indexAdd(byAccount, account, tab);
+      changed = true;
     }
     tab.expires = expires;
     const services = store.webGrants(account);
     const validSources = new Set(services.map(s => s.source));
     for (const r of [...tab.routes.values()]) {
-      if (!validSources.has(r.source)) dropRoute(r);
+      if (!validSources.has(r.source)) { dropRoute(r); changed = true; }
     }
     const covered = new Set();
     for (const r of tab.routes.values()) covered.add(r.host + "\0" + r.service);
@@ -108,7 +125,9 @@ export function webSessions(store) {
       routes.set(route.id, route);
       indexAdd(byHost, host, route);
       indexAdd(bySource, source, route);
+      changed = true;
     }
+    if (changed) onChange?.(account);
     return { account, session, expires, routes: [...tab.routes.values()].map(({ id, host, service, grant, peer, deviceToken }) =>
       ({ id, host, device: tab.id, service, grant, publicKey: peer, token: deviceToken })) };
   }
@@ -116,7 +135,10 @@ export function webSessions(store) {
   function release({ account, session }, publicKey) {
     const { tab } = resolveTab(publicKey);
     const dropped = [];
-    if (tab && tab.account === account && tab.session === session) remove(tab, dropped);
+    if (tab && tab.account === account && tab.session === session) {
+      remove(tab, dropped);
+      onChange?.(account);
+    }
     return dropped;
   }
 
