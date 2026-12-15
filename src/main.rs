@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: MPL-2.0
+mod assets;
+mod clerk;
+mod control;
+mod directory;
+mod error;
+mod http;
+mod legacy;
+mod quota;
+mod relay;
+mod store;
+mod sync;
+mod web;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+pub fn digest(value: impl AsRef<[u8]>) -> String {
+    BASE64.encode(Sha256::digest(value.as_ref()))
+}
+
+pub fn random() -> String {
+    BASE64.encode(rand::random::<[u8; 32]>())
+}
+
+pub fn valid_id(value: &str) -> bool {
+    value.len() == 43 && BASE64.decode(value).is_ok()
+}
+
+use crate::{
+    directory::{Directory, State},
+    quota::{Limits, MIB},
+};
+use serde_json::json;
+use std::{
+    env,
+    fs::{self, OpenOptions},
+    io,
+    net::IpAddr,
+    path::PathBuf,
+};
+use tokio::net::TcpListener;
+
+fn option(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn allowance(name: &str, default: i64) -> io::Result<i64> {
+    let Some(value) = option(name) else {
+        return Ok(default * MIB as i64);
+    };
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n >= 0)
+        .and_then(|n| n.checked_mul(MIB as i64))
+        .ok_or_else(|| invalid(&format!("{name} must be a non-negative number of MiB")))
+}
+
+fn valid_stun(value: &str) -> bool {
+    let Some(server) = value.strip_prefix("stun:") else {
+        return false;
+    };
+    let (host, port) = server
+        .split_once(':')
+        .map_or((server, None), |(host, port)| (host, Some(port)));
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+        && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0))
+}
+
+fn port() -> io::Result<u16> {
+    option("PORT")
+        .unwrap_or_else(|| "8765".into())
+        .parse()
+        .map_err(|_| invalid("Invalid PORT"))
+}
+
+async fn start(
+    listener: TcpListener,
+    origin: String,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
+    if !store::valid_origin(&origin) {
+        return Err(invalid(
+            "Set CONNECT_ORIGIN to an HTTPS or HTTP loopback origin without a trailing slash",
+        ));
+    }
+    let key = option("CLERK_PUBLISHABLE_KEY").unwrap_or_default();
+    let issuer = clerk::issuer(&key).ok_or_else(|| invalid("Invalid CLERK_PUBLISHABLE_KEY"))?;
+    let clerk = clerk::Clerk::new(&issuer, &origin, option("CLERK_AUDIENCE").as_deref());
+    #[cfg(test)]
+    let clerk = {
+        let mut c = clerk;
+        c.fixture(serde_json::from_str(&env::var("CONNECT_TEST_JWKS").unwrap()).unwrap());
+        c
+    };
+    let allowed =
+        env::var_os("CONNECT_ALLOWED_ACCOUNT_ID").map(|v| v.to_string_lossy().to_string());
+    if allowed.as_deref().is_some_and(|id| !valid_id(id)) {
+        return Err(invalid("Invalid CONNECT_ALLOWED_ACCOUNT_ID"));
+    }
+    let stun = option("CONNECT_STUN");
+    if stun.as_deref().is_some_and(|s| !valid_stun(s)) {
+        return Err(invalid("Invalid CONNECT_STUN"));
+    }
+    let proxy = option("CONNECT_PROXY_IP")
+        .map(|v| v.parse::<IpAddr>())
+        .transpose()
+        .map_err(|_| invalid("Invalid CONNECT_PROXY_IP"))?;
+    let limits = Limits {
+        relay: allowance("CONNECT_RELAY_MIB", 1024)?,
+        total: allowance("CONNECT_RELAY_TOTAL_MIB", 102400)?,
+        sync: allowance("CONNECT_SYNC_MIB", 512)?,
+        sync_total: allowance("CONNECT_SYNC_TOTAL_MIB", 51200)?,
+    };
+    let dir = PathBuf::from(option("CONNECT_DATA_DIR").unwrap_or_else(|| "data".into()));
+    let mut folder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    folder.recursive(true).create(&dir)?;
+    let path = dir.join("connect.sqlite");
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.write(true).read(true).create(true).truncate(false);
+    let lock = options.open(dir.join("connect.lock"))?;
+    lock.try_lock()
+        .map_err(|_| io::Error::other("The Connect database is already in use"))?;
+    options.open(&path)?;
+    let portal = option("CONNECT_AI_DIR").map(PathBuf::from);
+    let state = State::open(
+        &path,
+        origin.clone(),
+        portal.is_some(),
+        stun,
+        allowed.clone(),
+        limits,
+    )
+    .map_err(|e| {
+        if e.0 == 409 {
+            invalid("Check CONNECT_ORIGIN against the original trusted origin")
+        } else {
+            io::Error::other("Cannot open the Connect directory")
+        }
+    })?;
+    let mut config = json!({"issuer":issuer,"publishableKey":key,"wire":2,"instance":state.instance,
+        "salt":state.salt,"maxFrame":relay::MAX_FRAME,"features":["control","binary","sync2"]});
+    if portal.is_some() {
+        config["portal"] = json!(true);
+    }
+    if allowed.is_some() {
+        config["restricted"] = json!(true);
+    }
+    let assets = assets::Assets::load(portal.as_deref(), &origin, &issuer, &config)?;
+    let directory = Directory::spawn(state, &path)
+        .map_err(|_| io::Error::other("Cannot start directory workers"))?;
+    let app = http::App::new(origin.clone(), proxy, clerk, directory.clone(), assets);
+    #[cfg(test)]
+    println!("READY {origin}");
+    #[cfg(not(test))]
+    println!(
+        "Connect listening on port {}",
+        listener.local_addr()?.port()
+    );
+    tokio::select! {
+        result = http::serve(listener, app) => result,
+        _ = stop => {
+            directory.call(|s| {
+                s.release();
+                Ok(())
+            }).await.map_err(|_| io::Error::other("Directory is busy"))?;
+            Ok(())
+        }
+    }
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+        tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[tokio::main]
+async fn main() -> io::Result<()> {
+    let port = port()?;
+    if env::args().nth(1).as_deref() == Some("--healthcheck") {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()
+            .map_err(io::Error::other)?;
+        let result = client
+            .get(format!("http://127.0.0.1:{port}/healthz"))
+            .send()
+            .await
+            .map_err(io::Error::other)?;
+        if !result.status().is_success() {
+            return Err(io::Error::other("Health check failed"));
+        }
+        return Ok(());
+    }
+    let origin = option("CONNECT_ORIGIN").unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+    let bind = option("CONNECT_BIND").unwrap_or_else(|| "127.0.0.1".into());
+    if port == 0 || !(bind == "127.0.0.1" || bind == "0.0.0.0" && origin.starts_with("https://")) {
+        return Err(invalid("Use loopback or configure a private HTTPS proxy"));
+    }
+    let listener = TcpListener::bind((bind.as_str(), port)).await?;
+    start(listener, origin, shutdown()).await
+}
+
+// The separate test target listens only on loopback and exits with its parent.
+#[cfg(test)]
+#[tokio::test]
+async fn fixture() {
+    if option("CONNECT_TEST_JWKS").is_none() {
+        return;
+    }
+    let listener = TcpListener::bind(("127.0.0.1", port().unwrap()))
+        .await
+        .unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    start(listener, origin, async {
+        let _ = tokio::task::spawn_blocking(|| io::stdin().read_line(&mut String::new())).await;
+    })
+    .await
+    .unwrap()
+}

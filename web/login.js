@@ -59,8 +59,30 @@ function load(url, publishableKey) {
 }
 
 async function signIn() {
-  const { issuer, publishableKey, portal: enabled, restricted } = await (await fetch("/config", { redirect: "error" })).json();
+  const inline = document.querySelector('meta[name="connect-config"]')?.content;
+  const { issuer, publishableKey, portal: enabled, restricted } = inline
+    ? JSON.parse(inline) : await (await fetch("/config", { redirect: "error" })).json();
   if (portal && !enabled) return location.replace("/");
+  if (refresh) {
+    const frame = window.frameElement;
+    if (!frame) return location.replace("/login");
+    await load(issuer + "/npm/@clerk/clerk-js@6.50.4/dist/clerk.browser.js", publishableKey);
+    const clerk = window.Clerk;
+    await clerk.load({ telemetry: { disabled: true } });
+    const session = clerk.session;
+    const end = () => frame.dispatchEvent(new Event("connect-ended"));
+    if (!session) return end();
+    clerk.addListener(({ session: active }) => { if (active?.id !== session.id) end(); });
+    async function getToken() {
+      const token = await session.getToken({ skipCache: true });
+      if (!token || clerk.session?.id !== session.id) {
+        end();
+        throw new Error("Session ended.");
+      }
+      return token;
+    }
+    return frame.dispatchEvent(new CustomEvent("connect-ready", { detail: getToken }));
+  }
   await Promise.all([
     load(issuer + "/npm/@clerk/ui@1.47.5/dist/ui.browser.js"),
     load(issuer + "/npm/@clerk/clerk-js@6.50.4/dist/clerk.browser.js", publishableKey),
@@ -85,23 +107,6 @@ async function signIn() {
   await clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor }, appearance,
     signInForceRedirectUrl: returnTo, signUpForceRedirectUrl: returnTo,
     afterSignOutUrl: location.origin + "/", telemetry: { disabled: true } });
-  if (refresh) {
-    const frame = window.frameElement;
-    if (!frame) return location.replace("/login");
-    const session = clerk.session;
-    const end = () => frame.dispatchEvent(new Event("connect-ended"));
-    if (!session) return end();
-    clerk.addListener(({ session: active }) => { if (active?.id !== session.id) end(); });
-    async function getToken() {
-      const token = await session.getToken({ skipCache: true });
-      if (!token || clerk.session?.id !== session.id) {
-        end();
-        throw new Error("Session ended.");
-      }
-      return token;
-    }
-    return frame.dispatchEvent(new CustomEvent("connect-ready", { detail: getToken }));
-  }
   get("footnote").hidden = !pairing;
   const signOutRequested = portal && sessionStorage.getItem("connect-sign-out");
   if (portal) sessionStorage.removeItem("connect-sign-out");

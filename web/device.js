@@ -12,33 +12,41 @@ async function tabKey() {
 
 export async function device(token, signal, onEnd, onSuspend = onEnd) {
   let key = await tabKey();
-  let session, expiry, suspended = false, ended = false;
+  const secrets = new Map();
+  let session, expiry, inFlight, suspended = false, ended = false;
   let revision = 1, verified = 0;
-  async function post(action, bearer, keepalive = false) {
-    const body = action === "logout" ? {} : { publicKey: key.publicKey };
+  async function post(action, bearer, keepalive = false, extra, requestSignal) {
+    const body = action === "logout" ? {} : { publicKey: key.publicKey, ...extra };
     if (action === "web" && session) body.session = session.session;
-    const response = await fetch("/v1/" + action, {
+    const timeout = extra?.wait ? 30000 : 15000;
+    const signals = [signal, AbortSignal.timeout(timeout), ...(requestSignal ? [requestSignal] : [])];
+    const response = await fetch((action === "attach" ? "/v2/" : "/v1/") + action, {
       method: "POST", cache: "no-store", credentials: "omit", redirect: "error", keepalive,
-      signal: keepalive ? undefined : AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+      signal: keepalive ? undefined : AbortSignal.any(signals),
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + bearer },
       body: JSON.stringify(body),
     });
     if (!response.ok) throw Object.assign(new Error("Cannot verify this session."), { status: response.status });
     if (response.status === 200) return response.json();
+    return null;
   }
   function end() {
     if (ended || signal.aborted) return;
     ended = true;
+    inFlight?.abort();
+    secrets.clear();
     onEnd();
   }
   function suspend() {
     if (suspended || ended || signal.aborted) return;
     suspended = true;
     revision++;
+    inFlight?.abort();
     clearTimeout(expiry);
     onSuspend();
     if (key && session.expires > Date.now()) void post("leave", token, true).catch(() => {});
     key = null;
+    secrets.clear();
   }
   function accept(value, bearer) {
     signal.throwIfAborted();
@@ -68,6 +76,7 @@ export async function device(token, signal, onEnd, onSuspend = onEnd) {
   signal.addEventListener("abort", () => {
     clearTimeout(expiry);
     frame.remove();
+    secrets.clear();
     if (session && key) void post("leave", token, true).catch(() => {});
   }, { once: true });
   signal.throwIfAborted();
@@ -80,9 +89,9 @@ export async function device(token, signal, onEnd, onSuspend = onEnd) {
     const getToken = await Promise.race([ready.promise, cancelled]);
     return Promise.race([getToken(), cancelled]);
   }
-  document.addEventListener("visibilitychange", () => { revision++; }, { signal, capture: true });
+  document.addEventListener("visibilitychange", () => { revision++; inFlight?.abort(); }, { signal, capture: true });
   const initial = accept(await post("web", token), token);
-  async function check() {
+  async function check(wait = false) {
     signal.throwIfAborted();
     if (ended) throw Object.assign(new Error("Session ended."), { status: 401 });
     if (session.expires <= Date.now()) suspend();
@@ -93,9 +102,13 @@ export async function device(token, signal, onEnd, onSuspend = onEnd) {
     if (!key) key = await tabKey();
     signal.throwIfAborted();
     if (version !== revision || ended) throw new Error("Session check superseded.");
+    const longPoll = !resume && !verify && wait === true && !!session.version && session.expires - Date.now() > 26000;
+    const controller = longPoll ? new AbortController() : null;
+    if (controller) inFlight = controller;
     let value;
     try {
-      value = await post(resume ? "web" : "renew", bearer);
+      value = await post(resume ? "web" : "renew", bearer, false,
+        longPoll ? { version: session.version, wait: true } : undefined, controller?.signal);
     } catch (error) {
       // A server restart forgets live tabs. Reopen only after checking Clerk again.
       if (error.status === 401 && !resume) {
@@ -104,9 +117,15 @@ export async function device(token, signal, onEnd, onSuspend = onEnd) {
       }
       if (error.status === 401 || error.status === 403) end();
       throw error;
+    } finally {
+      if (inFlight === controller) inFlight = null;
     }
     if (!resume && session.expires <= Date.now()) suspend();
     if (version !== revision || ended) throw new Error("Session check superseded.");
+    if (value === null) {
+      verified = version;
+      return { status: "connected", ...session, unchanged: true };
+    }
     const status = accept(value, bearer);
     // A failed refresh or a newer visibility event must keep the tab covered.
     verified = version;
@@ -115,17 +134,29 @@ export async function device(token, signal, onEnd, onSuspend = onEnd) {
   let pending = Promise.resolve();
   return {
     id: initial.account,
+    get session() { return session.session; },
+    attach: () => post("attach", token),
     get expires() { return session.expires; },
     suspend,
-    status() {
-      pending = pending.then(check, check);
+    status(wait = false) {
+      if (!wait) inFlight?.abort();
+      const run = () => check(wait);
+      pending = pending.then(run, run);
       return pending;
     },
     async routes(status) {
-      return Promise.all(status.routes.map(async route => ({ ...route,
-        side: "device", origin: location.origin, stun: status.stun,
-        secret: await webSecret(key.privateKey, route.publicKey, route),
-      })));
+      const currentKey = key;
+      const activeIds = new Set(status.routes.map(route => route.id));
+      for (const id of secrets.keys()) if (!activeIds.has(id)) secrets.delete(id);
+      return Promise.all(status.routes.map(async route => {
+        const tag = `${currentKey.publicKey}:${route.publicKey}:${route.host}:${route.device}:${route.service}`;
+        let cached = secrets.get(route.id);
+        if (!cached || cached.tag !== tag) {
+          cached = { tag, secret: await webSecret(currentKey.privateKey, route.publicKey, route) };
+          if (key === currentKey && !suspended && !ended) secrets.set(route.id, cached);
+        }
+        return { ...route, side: "device", origin: location.origin, stun: status.stun, secret: cached.secret };
+      }));
     },
     logout() { void post("logout", token, true).catch(() => {}); },
   };
