@@ -634,3 +634,77 @@ test("relay pauses and resumes on slow receiver drain, and closes with 4008 if s
   for (let i = 0; i < 120 && a2.readyState === 1; i++) a2.send(chunk, { binary: true });
   assert.equal(await closed2, 4008);
 });
+
+// Catches regressions in binary octet-stream snapshot writes/reads, off-thread SQLite worker persistence, JSON/BLOB interop, and CAS conflicts.
+test("binary sidebar snapshots round-trip off-thread, interop with JSON and wake binary long-poll readers", { timeout: 5000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "connect-h3-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const publishableKey = "pk_test_" + Buffer.from("issuer.example.org$").toString("base64url");
+  const server = createConnect({ path: join(dir, "connect.sqlite"), origin: "http://127.0.0.1", publishableKey }, digest);
+  t.after(() => server.close());
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const reqRaw = (path, headers, body) => new Promise((resolve, reject) => {
+    const req = request("http://127.0.0.1", {
+      port: server.address().port, method: "POST", path,
+      headers: { Host: "127.0.0.1", Origin: "http://127.0.0.1", ...headers, "Content-Length": body.length },
+    }, res => {
+      const chunks = [];
+      res.on("data", c => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+  const postJson = async (action, token, data, extraHeaders = {}) => {
+    const res = await reqRaw("/v1/" + action, {
+      Authorization: "Bearer " + token, "Content-Type": "application/json", ...extraHeaders,
+    }, Buffer.from(JSON.stringify(data)));
+    return { ...res, json: res.headers["content-type"]?.includes("application/json") && res.body.length ? JSON.parse(res.body) : null };
+  };
+
+  const tokA = opaque(), pubA = createECDH("prime256v1").generateKeys("base64url");
+  const { json: { id: idA } } = await postJson("link", tokA, { name: "A", publicKey: pubA });
+  await postJson("identify", "member", { id: idA });
+  const initialBox = randomBytes(128).toString("base64url");
+  assert.equal((await postJson("start", tokA, { key: opaque(64), box: initialBox })).status, 204);
+
+  // Reading a legacy base64url TEXT snapshot with Accept: application/octet-stream decodes cleanly to raw bytes.
+  const binFromText = await postJson("read", tokA, { revision: 0 }, { Accept: "application/octet-stream" });
+  assert.equal(binFromText.status, 200);
+  assert.equal(binFromText.headers["content-type"], "application/octet-stream");
+  assert.equal(binFromText.headers["x-connect-revision"], "1");
+  assert.equal(binFromText.headers["x-connect-epoch"], "1");
+  assert.deepEqual(binFromText.body, Buffer.from(initialBox, "base64url"));
+
+  // Binary write persists BLOB off-thread via snapshot-worker and wakes a waiting binary long-poll reader.
+  const tokB = opaque(), pubB = createECDH("prime256v1").generateKeys("base64url");
+  const { json: { id: idB } } = await postJson("link", tokB, { name: "B", publicKey: pubB });
+  await postJson("identify", "member", { id: idB });
+  assert.equal((await postJson("approve", tokA, { id: idB, key: opaque(64), epoch: 1, revision: 1, box: initialBox })).status, 204);
+
+  const waitingBin = postJson("read", tokB, { revision: 2, wait: true }, { Accept: "application/octet-stream" });
+  await new Promise(r => setTimeout(r, 25));
+  const rawPayload = randomBytes(128 * 1024);
+  const writeRes = await reqRaw("/v1/write", {
+    Authorization: "Bearer " + tokA, "Content-Type": "application/octet-stream", "X-Connect-Revision": "2",
+  }, rawPayload);
+  assert.equal(writeRes.status, 204);
+
+  const woke = await waitingBin;
+  assert.equal(woke.status, 200);
+  assert.equal(woke.headers["content-type"], "application/octet-stream");
+  assert.equal(woke.headers["x-connect-revision"], "3");
+  assert.deepEqual(woke.body, rawPayload);
+
+  // Stale revision fails CAS with 409, and JSON reader still reads BLOB as canonical base64url.
+  const conflict = await reqRaw("/v1/write", {
+    Authorization: "Bearer " + tokA, "Content-Type": "application/octet-stream", "X-Connect-Revision": "2",
+  }, rawPayload);
+  assert.equal(conflict.status, 409);
+
+  const jsonFromBlob = await postJson("read", tokA, { revision: 0 });
+  assert.equal(jsonFromBlob.status, 200);
+  assert.equal(jsonFromBlob.json.revision, 3);
+  assert.equal(jsonFromBlob.json.box, rawPayload.toString("base64url"));
+});

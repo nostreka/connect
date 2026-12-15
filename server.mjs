@@ -5,7 +5,9 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { clerkIssuer, clerkVerifier, webOrigin } from "./clerk.mjs";
-import { digest, openStore, Rejected, requireThat, validId, snapshotLimit } from "./store.mjs";
+import {
+  boxToBase64Url, boxToBuffer, digest, openStore, rawSnapshotLimit, Rejected, requireThat, snapshotLimit, validId,
+} from "./store.mjs";
 import { webSessions } from "./sessions.mjs";
 import { relay } from "./relay.mjs";
 import { portal, prepareAsset, sendAsset } from "./portal.mjs";
@@ -30,6 +32,47 @@ function reply(res, status, value) {
   const body = Buffer.from(JSON.stringify(value));
   res.writeHead(status, { "Content-Type": "application/json", "Content-Length": body.length });
   res.end(body);
+}
+
+async function parseBinary(req, max) {
+  requireThat(Number(req.headers["content-length"] ?? 0) <= max, 413);
+  let length = 0;
+  const chunks = [];
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    length += chunk.length;
+    requireThat(length <= max, 413);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, length);
+}
+
+function acceptsBinary(req) {
+  const accept = req.headers.accept;
+  if (!accept) return false;
+  return accept.split(",").some(part => part.trim().split(";")[0].toLowerCase() === "application/octet-stream");
+}
+
+function replySnapshot(res, snapshot, device, binary) {
+  if (res.destroyed || res.writableEnded) return;
+  if (!snapshot) return reply(res, 204);
+  if (binary) {
+    const raw = boxToBuffer(snapshot.box);
+    res.writeHead(200, {
+      "Content-Type": "application/octet-stream",
+      "Content-Length": raw.length,
+      "X-Connect-Revision": String(snapshot.revision),
+      "X-Connect-Epoch": String(snapshot.epoch),
+      "X-Connect-Key-Sender": device.keySender,
+      "X-Connect-Key-Box": device.keyBox,
+    });
+    return res.end(raw);
+  }
+  reply(res, 200, {
+    revision: snapshot.revision,
+    epoch: snapshot.epoch,
+    box: boxToBase64Url(snapshot.box),
+    key: { sender: device.keySender, box: device.keyBox },
+  });
 }
 
 async function parseBody(req, max) {
@@ -145,17 +188,15 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
     return result;
   }
 
-  function wait(res, d, auth, revision) {
+  function wait(res, d, auth, revision, binary = false) {
     registerWaiter(waiting, d.account, d.id, res, 20_000, snapshot => {
       try {
         const current = store.device(auth);
         requireThat(!current.expires && current.account && current.keyBox, 403);
         const value = snapshot !== undefined
-          ? (snapshot && snapshot.revision !== revision
-              ? { ...snapshot, key: { sender: current.keySender, box: current.keyBox } }
-              : undefined)
-          : store.dispatch(current, "read", { revision });
-        reply(res, value ? 200 : 204, value);
+          ? (snapshot && snapshot.revision !== revision ? snapshot : null)
+          : store.readSnapshot(current.account);
+        replySnapshot(res, value && value.revision !== revision ? value : null, current, binary);
       } catch (error) {
         reply(res, error instanceof Rejected ? error.status : 500);
       }
@@ -233,6 +274,30 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
       const auth = sessionAction ? null : digest(token);
       // Reject unauthenticated device requests before reading and parsing the body.
       if (!sessionAction && action !== "link") store.device(auth);
+      const binaryWrite = action === "write" && req.headers["content-type"]?.split(";")[0] === "application/octet-stream";
+      if (binaryWrite) {
+        const revRaw = req.headers["x-connect-revision"];
+        requireThat(typeof revRaw === "string" && /^\d+$/.test(revRaw));
+        const revision = Number(revRaw);
+        requireThat(Number.isSafeInteger(revision) && revision >= 0);
+        const pre = store.device(auth);
+        if (web && pre.web && !pre.expires) throw new Rejected(401);
+        requireThat(!pre.expires && pre.account && pre.keyBox, 403);
+        const box = await parseBinary(req, rawSnapshotLimit);
+        requireThat(box.length >= 30 && box.length <= rawSnapshotLimit);
+        const d = store.device(auth, Date.now());
+        if (web && d.web && !d.expires) throw new Rejected(401);
+        requireThat(!d.expires && d.account && d.keyBox, 403);
+        const group = waiting.get(d.account);
+        const hasWaiters = !!group?.size;
+        const updated = await store.writeSnapshot(d.account, revision, box, !hasWaiters);
+        const liveGroup = waiting.get(d.account);
+        if (liveGroup?.size) {
+          const snapshot = hasWaiters ? { revision: updated.revision, epoch: updated.epoch, box } : store.readSnapshot(d.account);
+          for (const w of [...liveGroup.values()]) w.wake(snapshot);
+        }
+        return reply(res, 204);
+      }
       const body = await parseBody(req, large ? snapshotLimit + 512 * 1024 : 70 * 1024);
       if (sessionAction) {
         requireThat(req.headers.origin === origin, 403);
@@ -298,13 +363,31 @@ export function createConnect({ path, origin, publishableKey, audience, stun, ai
         }
         return reply(res, 200, buildStatus(d, now));
       }
+      if (action === "read") {
+        requireThat(!d.expires && d.account && d.keyBox, 403);
+        requireThat(Number.isSafeInteger(body.revision) && body.revision >= 0);
+        const binary = acceptsBinary(req);
+        const snapshot = await store.readSnapshotAsync(d.account, body.revision);
+        if (!snapshot && body.wait === true) return wait(res, d, auth, body.revision, binary);
+        return replySnapshot(res, snapshot, d, binary);
+      }
+      if (action === "write") {
+        requireThat(!d.expires && d.account && d.keyBox, 403);
+        const group = waiting.get(d.account);
+        const updated = await store.writeSnapshot(d.account, body.revision, body.box);
+        const liveGroup = waiting.get(d.account);
+        if (liveGroup?.size) {
+          const snapshot = { revision: updated.revision, epoch: updated.epoch, box: body.box };
+          for (const w of [...liveGroup.values()]) w.wake(snapshot);
+        }
+        return reply(res, 204);
+      }
       const result = store.dispatch(d, action, body, now);
       if (action === "revoke") {
         const dropped = web ? web.revokeSource(body.id) : [];
         tunnel.close([body.id, ...dropped], 4003);
       } else if (action === "remove" || action === "recover") tunnel.invalidate();
-      if (action === "read" && !result && body.wait === true) return wait(res, d, auth, body.revision);
-      if (["write", "approve", "remove", "recover", "recovery"].includes(action)) {
+      if (["approve", "remove", "recover", "recovery"].includes(action)) {
         const group = waiting.get(d.account);
         if (group?.size) {
           const snapshot = store.readSnapshot(d.account);

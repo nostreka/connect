@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import { createHash, ECDH, randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import { validWebOrigin } from "./clerk.mjs";
 
 export class Rejected extends Error {
@@ -28,7 +29,12 @@ const encoded = (v, min, max) => {
 export const validId = v => encoded(v, 43, 43);
 const validKeyBox = v => encoded(v, 80, 512);
 export const snapshotLimit = 16 * 1024 * 1024;
+export const rawSnapshotLimit = 12 * 1024 * 1024;
 const validSnapshot = v => encoded(v, 40, snapshotLimit);
+export const boxToBuffer = box => box instanceof Uint8Array
+  ? Buffer.from(box.buffer, box.byteOffset, box.byteLength) : Buffer.from(box, "base64url");
+export const boxToBase64Url = box => typeof box === "string"
+  ? box : Buffer.from(box.buffer, box.byteOffset, box.byteLength).toString("base64url");
 const services = ["host", "tet", "tools"];
 const maxDevices = 32;
 const linkTTL = 10 * 60 * 1000;
@@ -252,6 +258,61 @@ export function openStore(path, allowedAccount) {
         AND h.expires IS NULL AND d.expires IS NULL AND m.expires IS NULL
         AND (? IS NULL OR h.account=?)
     `).get(source, hostId, service, account, allowedAccount ?? null, allowedAccount ?? null);
+  }
+
+  let worker = null, workerSeq = 0;
+  const workerPending = new Map();
+  const workerUrl = new URL("./snapshot-worker.mjs", import.meta.url);
+  function runWorker(message, transfer) {
+    if (!worker) {
+      worker = new Worker(workerUrl, { workerData: { path } });
+      worker.unref();
+      worker.on("message", reply => {
+        const job = workerPending.get(reply.id);
+        if (!job) return;
+        workerPending.delete(reply.id);
+        if (reply.ok) job.resolve(reply);
+        else job.reject(new Error(reply.message));
+      });
+      const failAll = error => {
+        worker = null;
+        for (const job of workerPending.values()) job.reject(error);
+        workerPending.clear();
+      };
+      worker.on("error", failAll);
+      worker.on("exit", code => { if (workerPending.size) failAll(new Error("Snapshot worker exited: " + code)); });
+    }
+    return new Promise((resolve, reject) => {
+      const id = ++workerSeq;
+      workerPending.set(id, { resolve, reject });
+      worker.postMessage({ id, ...message }, transfer);
+    });
+  }
+
+  async function writeSnapshot(account, revision, box, detach = false) {
+    requireThat(Number.isSafeInteger(revision) && revision >= 0);
+    if (box instanceof Uint8Array) requireThat(box.byteLength >= 30 && box.byteLength <= rawSnapshotLimit);
+    else requireThat(validSnapshot(box));
+    if (path === ":memory:") {
+      const row = statement("UPDATE accounts SET revision=revision+1, box=? WHERE id=? AND revision=? RETURNING revision, epoch")
+        .get(box, account, revision);
+      requireThat(row, 409);
+      return row;
+    }
+    const transfer = detach && box instanceof Uint8Array && box.byteOffset === 0 && box.byteLength === box.buffer.byteLength
+      ? [box.buffer] : [];
+    const { row } = await runWorker({ op: "write", account, revision, box }, transfer);
+    requireThat(row, 409);
+    return row;
+  }
+
+  async function readSnapshotAsync(account, revision) {
+    requireThat(Number.isSafeInteger(revision) && revision >= 0);
+    if (path === ":memory:") {
+      return statement("SELECT revision,epoch,box FROM accounts WHERE id=? AND revision!=?").get(account, revision) ?? null;
+    }
+    const { snapshot } = await runWorker({ op: "read", account, revision });
+    return snapshot;
   }
 
   function readSnapshot(account) {
@@ -488,7 +549,7 @@ export function openStore(path, allowedAccount) {
     if (saved.failures) statement("UPDATE recoveries SET failures=0, retry=0 WHERE account=?").run(d.account);
     const current = statement("SELECT revision,epoch,box FROM accounts WHERE id=?").get(d.account);
     if (key === undefined) {
-      return { ...current, recovery: { publicKey: saved.publicKey, box: saved.box },
+      return { ...current, box: boxToBase64Url(current.box), recovery: { publicKey: saved.publicKey, box: saved.box },
         key: { sender: saved.keySender, box: saved.keyBox } };
     }
     requireThat(validKeyBox(key) && validSnapshot(box));
@@ -545,15 +606,26 @@ export function openStore(path, allowedAccount) {
     if (action === "read") {
       const snapshot = statement(`SELECT revision,epoch,box FROM accounts
         WHERE id=? AND revision!=?`).get(d.account, revision);
-      return snapshot && { ...snapshot, key: { sender: d.keySender, box: d.keyBox } };
+      return snapshot && { ...snapshot, box: boxToBase64Url(snapshot.box), key: { sender: d.keySender, box: d.keyBox } };
     }
     requireThat(validSnapshot(box));
     requireThat(statement(`UPDATE accounts SET revision=revision+1, box=?
       WHERE id=? AND revision=?`).run(box, d.account, revision).changes, 409);
   }
 
+  function close() {
+    if (worker) {
+      const active = worker;
+      worker = null;
+      for (const job of workerPending.values()) job.reject(new Error("Store closed"));
+      workerPending.clear();
+      void active.terminate();
+    }
+    db.close();
+  }
+
   return {
     link, identify, checkWeb, webGrants, hasWebGrant, hosts, open, device, dispatch, authorize,
-    readSnapshot, loadEndedSessions, endSession, pruneEndedSessions, close: () => db.close(),
+    readSnapshot, readSnapshotAsync, writeSnapshot, loadEndedSessions, endSession, pruneEndedSessions, close,
   };
 }
