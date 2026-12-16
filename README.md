@@ -55,6 +55,23 @@ Connect reserves relay bytes in SQLite in chunks up to 256 KiB and returns unuse
 
 Downloads of public assets larger than 8 KiB share a 32 MiB/s limit with a 64 MiB burst, measured after content encoding. The relay paces traffic at 4 MiB/s per account and 64 MiB/s in total, with an initial burst. A frame including its header fits in 64 KiB. Queue limits are 256 KiB per channel direction, 1 MiB per data socket and 64 MiB globally. Control sockets have their own 128 KiB queue. A `relay_limited` event carries the next UTC reset time. Direct setup, sign-out and access changes remain available. A sync limit returns `429`. Overload returns `503`. Retry with backoff and keep local changes.
 
+## Image sources and notices
+
+For builds made with this recipe, keep the source files alongside the OCI archive. For a published registry image, match its digest in `image.txt` on the [release page](https://github.com/nostreka/connect/releases). Use the files from that same release. When distributing a local build, supply its own bundles. Preserve the sources for older images when publishing a new version.
+
+`/app/THIRD_PARTY_NOTICES` includes the license texts from the active Rust dependency graph. Build-only dependencies are marked separately. The Rust distribution supplies `COPYRIGHT-library.html` and `licenses/`. The matching `rust-sources.tar.gz` contains these files, the compiler's library sources in `rust-src.tar.xz`, and a Cargo vendor directory with the full lockfile closure, including other targets. The application and build scripts are in `connect.tar.gz`. With the image's Rust toolchain and a C compiler, rebuild from the two archives offline.
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf connect.tar.gz
+tar -xzf rust-sources.tar.gz -C connect
+cd connect && cargo build --frozen --release
+```
+
+`system-packages.tsv` lists the Debian binary package, version, architecture, source package and source version for the runtime image. The same file is in `/usr/share/doc/nostreka-connect/`. See `/usr/share/doc/*/copyright` for license terms. The compiler image is a separate build input. To inspect the exact distribution sources, including patches and packaging rules, extract `system-sources.tar`, run `sha256sum -c SHA256SUMS` inside `sources/` and use `dpkg-source -x` with the matching `.dsc`. In an appropriate Debian build environment with the declared build dependencies, run `dpkg-buildpackage -b -us -uc` inside the extracted source tree. You can rebuild the container with a compatible base or use a derived image to replace the shared libraries.
+
+To generate the bundles locally on Linux amd64, run `docker build -t connect:test .` followed by `bash .github/release-sources.sh connect:test target/sources`. The script uses isolated APT indexes and downloads sources without installing packages. When updating the Debian base, check the matching signed snapshot in `.github/system-sources.sh`.
+
 ## Run the release image
 
 The Linux amd64 image runs as UID and GID 1000. Each versioned GitHub release includes `connect.tar.gz`, `connect-linux-amd64.oci.tar.gz`, `image.txt` with the full GHCR image reference pinned by digest and `SHA256SUMS`.
