@@ -57,7 +57,8 @@ export async function start(t, { data, aiDir, allowedAccount, audience, limits =
     const origin = line.slice(6);
     function token(claims = {}) {
       const now = Math.floor(Date.now() / 1000);
-      const input = encode({ alg: "RS256", kid: "fixture" }) + "." + encode({
+      // Clerk includes a numeric oiat header. String-only parsers rejected every session.
+      const input = encode({ alg: "RS256", kid: "fixture", oiat: now }) + "." + encode({
         iss: issuer, azp: origin, sub: "member", sid: "session", iat: now, nbf: now, exp: now + 240,
         ...(audience && { aud: audience }), ...claims,
       });

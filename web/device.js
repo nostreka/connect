@@ -26,7 +26,12 @@ export async function device(token, signal, onEnd, onSuspend = onEnd) {
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + bearer },
       body: JSON.stringify(body),
     });
-    if (!response.ok) throw Object.assign(new Error("Cannot verify this session."), { status: response.status });
+    if (!response.ok) {
+      const error = new Error("Cannot verify this session.");
+      // The portal redirects on 401. Clerk just issued this token, so let the user retry instead.
+      if (response.status === 401 && action === "web" && !session) throw error;
+      throw Object.assign(error, { status: response.status });
+    }
     if (response.status === 200) return response.json();
     return null;
   }
