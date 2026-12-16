@@ -10,6 +10,19 @@ use serde::Deserialize;
 use std::{collections::HashMap, time::Duration};
 use tokio::sync::Mutex;
 
+const MAX_AGE: i64 = 300;
+const CLOCK_SKEW: i64 = 5;
+pub const DENY_MS: i64 = (MAX_AGE + CLOCK_SKEW) * 1000;
+
+pub fn account_id(issuer: &str, subject: &str) -> String {
+    digest(format!("{issuer}\0{subject}"))
+}
+
+// A short denial covers every JWT still valid after Clerk has removed a user.
+pub fn closed_account(account: &str) -> String {
+    digest(format!("closed\0{account}"))
+}
+
 pub fn issuer(key: &str) -> Option<String> {
     let encoded = key
         .strip_prefix("pk_live_")
@@ -70,7 +83,7 @@ impl Clerk {
         validation.set_required_spec_claims(&["sub", "exp", "iss", "nbf"]);
         validation.set_issuer(&[issuer]);
         validation.validate_nbf = true;
-        validation.leeway = 5;
+        validation.leeway = CLOCK_SKEW as u64;
         if let Some(aud) = audience {
             validation.required_spec_claims.insert("aud".into());
             validation.set_audience(&[aud]);
@@ -161,13 +174,13 @@ impl Clerk {
                 && c.sts.as_deref() != Some("pending")
                 && c.act.is_none()
                 && c.exp > c.iat
-                && c.iat >= time / 1000 - 300
-                && c.iat <= time / 1000 + 5,
+                && c.iat >= time / 1000 - MAX_AGE
+                && c.iat <= time / 1000 + CLOCK_SKEW,
             401,
         )?;
-        let expires = c.exp.min(c.iat + 300) * 1000;
+        let expires = c.exp.min(c.iat + MAX_AGE) * 1000;
         ensure(expires > time, 401)?;
-        let account = digest(format!("{}\0{}", self.issuer, c.sub));
+        let account = account_id(&self.issuer, &c.sub);
         let session = digest(format!("{}\0{}", account, c.sid));
         let identity = Identity {
             account,

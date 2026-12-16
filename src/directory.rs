@@ -443,7 +443,10 @@ impl State {
         ensure(
             identity.expires > now()
                 && identity.issued > self.cutoff
-                && !self.store.ended(&identity.session)?,
+                && !self.store.ended(&identity.session)?
+                && !self
+                    .store
+                    .ended(&crate::clerk::closed_account(&identity.account))?,
             401,
         )?;
         let account = self
@@ -483,7 +486,8 @@ impl State {
             }
             "logout" => {
                 ensure(fields.is_empty(), 400)?;
-                self.store.end_session(&id.session, now() + 305_000)?;
+                self.store
+                    .end_session(&id.session, now() + crate::clerk::DENY_MS)?;
             }
             "identify" | "block" => {
                 let target = body["id"].as_str().ok_or(Error(400))?;

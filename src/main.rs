@@ -42,9 +42,9 @@ use serde_json::json;
 use std::{
     env,
     fs::{self, OpenOptions},
-    io,
+    io::{self, Read},
     net::IpAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tokio::net::TcpListener;
 
@@ -88,6 +88,53 @@ fn port() -> io::Result<u16> {
         .unwrap_or_else(|| "8765".into())
         .parse()
         .map_err(|_| invalid("Invalid PORT"))
+}
+
+fn private_file(path: &Path) -> io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .write(true)
+        .read(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn lock_directory(dir: &Path) -> io::Result<fs::File> {
+    let lock = private_file(&dir.join("connect.lock"))?;
+    lock.try_lock()
+        .map_err(|_| io::Error::other("The Connect database is already in use"))?;
+    Ok(lock)
+}
+
+fn delete_account() -> io::Result<()> {
+    let dir =
+        PathBuf::from(option("CONNECT_DATA_DIR").ok_or_else(|| invalid("Set CONNECT_DATA_DIR"))?);
+    let origin = option("CONNECT_ORIGIN").ok_or_else(|| invalid("Set CONNECT_ORIGIN"))?;
+    let issuer = clerk::issuer(&option("CLERK_PUBLISHABLE_KEY").unwrap_or_default())
+        .ok_or_else(|| invalid("Set CLERK_PUBLISHABLE_KEY"))?;
+    let _lock = lock_directory(&dir)?;
+    let mut line = String::new();
+    io::stdin().take(1025).read_to_string(&mut line)?;
+    let subject = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(&line);
+    if line.len() > 1024 || subject.is_empty() || subject.contains(char::is_whitespace) {
+        return Err(invalid("Expected the exact Clerk user ID on stdin"));
+    }
+    store::delete_account(
+        &dir.join("connect.sqlite"),
+        &origin,
+        &clerk::account_id(&issuer, subject),
+    )
+    .map_err(|e| match e.0 {
+        404 => invalid("No matching Connect account or pending device"),
+        409 => invalid("Check the original Connect origin and data directory"),
+        _ => io::Error::other("Cannot confirm erasure and WAL truncation. Keep Connect stopped."),
+    })
 }
 
 async fn start(
@@ -134,14 +181,8 @@ async fn start(
     std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
     folder.recursive(true).create(&dir)?;
     let path = dir.join("connect.sqlite");
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.write(true).read(true).create(true).truncate(false);
-    let lock = options.open(dir.join("connect.lock"))?;
-    lock.try_lock()
-        .map_err(|_| io::Error::other("The Connect database is already in use"))?;
-    options.open(&path)?;
+    let _lock = lock_directory(&dir)?;
+    private_file(&path)?;
     let portal = option("CONNECT_AI_DIR").map(PathBuf::from);
     let state = State::open(&path, origin.clone(), stun, allowed.clone(), limits).map_err(|e| {
         if e.0 == 409 {
@@ -194,8 +235,17 @@ async fn shutdown() {
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args == ["--delete-account"] {
+        return delete_account();
+    }
+    if !args.is_empty() && args != ["--healthcheck"] {
+        return Err(invalid(
+            "Usage: nostreka-connect [--healthcheck | --delete-account]",
+        ));
+    }
     let port = port()?;
-    if env::args().nth(1).as_deref() == Some("--healthcheck") {
+    if !args.is_empty() {
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(3))

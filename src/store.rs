@@ -309,6 +309,46 @@ fn box_to_bytes(value: ValueRef<'_>) -> Result<Vec<u8>> {
     }
 }
 
+fn checkpoint(db: &Connection) -> Result<()> {
+    let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    ensure(busy == 0, 503)
+}
+
+// The caller holds connect.lock. Never initialize or migrate the operator's target.
+pub fn delete_account(path: &Path, origin: &str, external: &str) -> Result<()> {
+    let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let salt: String =
+        db.query_row("SELECT salt FROM installation WHERE id=1", [], |r| r.get(0))?;
+    ensure(origin == salt, 409)?;
+    db.execute_batch(PRAGMAS)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let account: String = tx.query_row(
+        "SELECT coalesce((SELECT account FROM identities WHERE external=?1),?1)",
+        [external],
+        |r| r.get(0),
+    )?;
+    let mut identities = tx.prepare(
+        "SELECT external FROM identities WHERE account=?1 UNION SELECT ?1 UNION SELECT ?2",
+    )?;
+    let until = now() + crate::clerk::DENY_MS;
+    for id in identities.query_map(params![account, external], |r| r.get::<_, String>(0))? {
+        tx.execute(
+            "INSERT OR REPLACE INTO ended_sessions(session,until) VALUES(?,?)",
+            params![crate::clerk::closed_account(&id?), until],
+        )?;
+    }
+    drop(identities);
+    // Foreign keys remove hosted routes, sync declarations, heads and all block states.
+    let devices = tx.execute("DELETE FROM devices WHERE account=?", [&account])?;
+    tx.execute("DELETE FROM identities WHERE account=?", [&account])?;
+    tx.execute("DELETE FROM vaults WHERE account=?", [&account])?;
+    tx.execute("DELETE FROM egress WHERE account=?", [&account])?;
+    let accounts = tx.execute("DELETE FROM accounts WHERE id=?", [&account])?;
+    ensure(accounts + devices > 0, 404)?;
+    tx.commit()?;
+    checkpoint(&db)
+}
+
 impl Store {
     #[cfg(test)]
     pub fn open(path: &Path, allowed: Option<String>) -> Result<Self> {
@@ -413,9 +453,7 @@ impl Store {
         let setup = install(&db, legacy)?;
         db.commit()?;
         // Do not leave old pages containing names, origins or credentials in the WAL.
-        let busy: i64 =
-            connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        ensure(busy == 0, 503)?;
+        checkpoint(&connection)?;
         Ok((
             Self {
                 db: connection,

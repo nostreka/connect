@@ -131,6 +131,19 @@ The original sync format stores a single encrypted snapshot. Format 2 stores a s
 
 Blocking immediately disables the credential, ends forwarding and revokes affected routes. A blocked reader stays in the roster with `blocked: true` and `sidebar: true` until rotation. New sidebar publications fail with `409` until a remaining reader removes the blocked reader and rotates to a new epoch. Exclude every blocked reader from the new key envelopes. Independent host sessions require revocation at the host. Blocking cannot erase copies a device already received.
 
+### Erase one account offline
+
+1. Verify the request and the exact Clerk user ID (`sub`) in the original issuer. Never request the passphrase. Close ingress and stop Connect, including upgraded connections. This disconnects **all** clients. Stop independent host sessions separately.
+2. Revoke the user's sessions and delete the user in Clerk. Confirm that the issuer has stopped issuing tokens for that subject and any linked identities. Keep traffic closed if you cannot confirm this. Connect does not call Clerk administration APIs.
+3. Run the same Connect version as the service user with its original `CONNECT_DATA_DIR`, `CONNECT_ORIGIN` and `CLERK_PUBLISHABLE_KEY`. Supply the verified ID as one line on standard input, then EOF. Keep it out of arguments, logs and shell history.
+
+   ```sh
+   nostreka-connect --delete-account
+   ```
+
+   The command requires exclusive access to an existing installation. It removes membership (including identified requests), login mappings, grants, the vault, sync data and account usage in one transaction, then truncates the WAL. Installation-wide usage remains charged. An account-specific denial hash expires after 305 seconds, covering already issued JWTs. Expired denials are collected while the service is running. An unknown subject or a failed checkpoint returns an error. Verify the result before restarting, as the deletion can already be committed if a checkpoint fails.
+4. Update the independent recovery state before reopening. Check that the old devices cannot connect and unaffected devices can reconnect. Handle external logs, processors and retained backups separately. This operation cannot erase copies on hosts or other devices.
+
 Restore a stale backup in isolation. It can reintroduce revoked devices and old usage limits. Reconcile membership, grants, key epochs and allowances against independent current records before admitting clients. If that evidence is unavailable, keep the restored credentials offline and establish fresh trust.
 
 Code is licensed under MPL-2.0. See [trademarks](TRADEMARK.md) and the [font license](web/OFL.txt).

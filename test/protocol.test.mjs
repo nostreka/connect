@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
 import { createECDH, createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import test from "node:test";
-import { start } from "./server.mjs";
+import { erase, start } from "./server.mjs";
 
 const ISSUER = "https://issuer.example.org";
 const digest = value => createHash("sha256").update(value).digest("base64url");
@@ -438,8 +438,7 @@ test("binary sidebar snapshots interop with JSON, wake binary long-poll readers 
   assert.equal((await post(srv, "read", devA.token, { revision: 3 })).status, 204);
 });
 
-async function enrolled(srv) {
-  const jwt = srv.token();
+async function enrolled(srv, jwt = srv.token()) {
   const owner = await linkDevice(srv, jwt);
   assert.equal((await post(srv, "start", owner.token)).status, 204);
   const operator = await linkDevice(srv, jwt, { operator: true, services: ["host", "tet"] });
@@ -810,4 +809,72 @@ test("temporary recipients accept routes only and disappear on lock or expiry", 
   assert.equal((await post(srv, "block", jwt, { id: owner.id })).status, 204);
   assert.equal((await post(srv, "remove", other.token, { id: other.id })).status, 204);
   assert.equal((await post(srv, "fleet", jwt)).json.devices.length, 2);
+});
+
+async function sidebar(srv, { token }) {
+  assert.equal((await post(srv, "start", token, { key: opaque(64), box: opaque(128) })).status, 204);
+  const { convert } = (await post(srv, "status", token, { sync: 2 })).json.sync;
+  const id = opaque(), data = randomBytes(96), box = opaque(128);
+  for (const block of [id, opaque()]) {
+    const response = await fetch(srv.origin + "/v2/sync/stage", {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/octet-stream" },
+      body: Buffer.concat([Buffer.from(block), data]),
+    });
+    assert.equal(response.status, 204);
+  }
+  assert.equal((await post(srv, "/v2/sync/commit", token, {
+    op: "convert", revision: 1, epoch: 1, live: [id], box, convert,
+  })).status, 204);
+  assert.deepEqual((await post(srv, "/v2/sync/block", token, { id })).body, data);
+  return { id, data, box };
+}
+
+// Erasing one subject must invalidate even an unexpired login without losing another account or its allowance.
+test("offline account erasure closes access and purges the directory and encrypted records", { timeout: 60000 }, async t => {
+  const removed = new Set();
+  const srv = await start(t, { removed });
+  const login = srv.token(), other = srv.token({ sub: "other", sid: "elsewhere" });
+  const { owner, operator, host } = await enrolled(srv, login);
+  const pending = await linkDevice(srv, login);
+  const second = await enrolled(srv, other);
+  const vault = opaque(128);
+  assert.equal((await post(srv, "vault", owner.token, { box: vault })).status, 204);
+  const { id } = await sidebar(srv, owner);
+  const client = await control(t, srv, owner), op = await control(t, srv, operator, ["host"]);
+  await openChannel(client, op, host);
+  const standby = (await post(srv, "/v2/attach", owner.token)).json;
+  assert.match(erase(srv, "member").stderr, /already in use/);
+  assert.equal((await post(srv, "fleet", login)).status, 200);
+  await srv.stop();
+  await Promise.all([client.closed(), op.closed()]);
+  removed.add("member");
+  assert.throws(() => srv.token(), /removed/);
+  assert.match(erase({ ...srv, origin: "https://wrong.example.org" }, "member").stderr, /original Connect origin/);
+  assert.match(erase(srv, "member\nother").stderr, /exact Clerk user ID/);
+  assert.match(erase(srv, "unknown").stderr, /No matching/);
+  const result = erase(srv, "member");
+  assert.equal(result.status, 0, result.stderr);
+  const path = join(srv.data, "connect.sqlite");
+  assert.equal(statSync(path + "-wal", { throwIfNoEntry: false })?.size ?? 0, 0);
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+    assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+    for (const table of ["accounts", "identities", "vaults", "devices", "sync_heads", "sync_blocks", "egress"]) {
+      const column = table === "accounts" ? "id" : "account";
+      assert.equal(db.prepare(`SELECT 1 FROM ${table} WHERE ${column}=?`).get(srv.account), undefined);
+    }
+    assert.equal(db.prepare("SELECT count(*) AS n FROM routes").get().n, 2);
+    assert.ok(db.prepare("SELECT 1 FROM egress WHERE account='' AND bytes>0").get());
+    assert.deepEqual({ ...db.prepare("SELECT bytes,blocks FROM sync_usage").get() }, { bytes: 0, blocks: 0 });
+  } finally { db.close(); }
+  const bytes = readFileSync(path);
+  for (const value of [srv.account, vault, id, host.id, operator.id, pending.id]) assert.ok(!bytes.includes(value));
+  const after = await start(t, { data: srv.data, port: new URL(srv.origin).port, removed });
+  assert.equal((await post(after, "fleet", login)).status, 401);
+  assert.equal(await dialWs(t, after.origin, standby, "/v2/control").closed(), 4003);
+  assert.equal(await dialWs(t, after.origin, { id: host.id, token: host.b, nonce: opaque() }).closed(), 4003);
+  for (const device of [owner, operator, pending]) assert.equal((await post(after, "status", device.token)).status, 401);
+  assert.equal((await post(after, "fleet", other)).status, 200);
+  await openChannel(await control(t, after, second.owner), await control(t, after, second.operator, ["host"]), second.host);
 });
