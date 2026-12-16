@@ -3,8 +3,7 @@
 //! operator connects on demand to a waiting legacy client.
 use crate::{
     directory::{Room, State},
-    error::{Error, Result, ensure},
-    now,
+    error::{Result, ensure},
     relay::{Lease, Outbox, Port, Session},
     valid_id,
 };
@@ -16,27 +15,23 @@ use std::sync::{
 };
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Hello {
     id: String,
     token: String,
     nonce: String,
     with_tet: Option<String>,
-    #[serde(default)]
-    bind_host: bool,
 }
 
 struct Side {
     nonce: String,
     port: Port,
-    bind: bool,
+    device: String,
 }
 
 pub struct Pair {
     host: Option<Side>,
     device: Option<Side>,
-    identity: Option<String>,
-    bound: Option<String>,
     with_tet: Option<String>,
     lease: Lease,
 }
@@ -51,11 +46,11 @@ impl Pair {
     pub fn with_tet(&self) -> Option<&str> {
         self.with_tet.as_deref()
     }
-    fn paired(&self) -> bool {
-        self.host.is_some() && self.device.is_some()
-    }
-    pub fn renew(&self, expiry: i64) {
-        self.lease.store(expiry, Ordering::Release);
+    pub fn online(&self, device: &str) -> bool {
+        self.host
+            .iter()
+            .chain(self.device.iter())
+            .any(|side| side.device == device && side.port.out.open())
     }
 }
 
@@ -79,8 +74,6 @@ impl State {
         let pair = room.legacy.entry(hello.id.clone()).or_insert_with(|| Pair {
             host: None,
             device: None,
-            identity: None,
-            bound: None,
             with_tet: None,
             lease: Arc::new(AtomicI64::new(grant.expires)),
         });
@@ -93,7 +86,11 @@ impl State {
         ensure(target.is_none(), 409)?;
         *target = Some(Side {
             nonce: hello.nonce,
-            bind: is_host && hello.bind_host,
+            device: if is_host {
+                grant.host.clone()
+            } else {
+                grant.device
+            },
             port: port.clone(),
         });
         if is_host {
@@ -102,8 +99,7 @@ impl State {
         if let (Some(host), Some(device)) = (&pair.host, &pair.device) {
             for (here, peer) in [(host, device), (device, host)] {
                 here.port.bind(0, &peer.port, pair.lease.clone());
-                let prefix = if here.bind { "bind:" } else { "" };
-                here.port.out.text(format!("{}{}", prefix, peer.nonce));
+                here.port.out.text(peer.nonce.clone());
             }
         } else if !is_host {
             for ep in room
@@ -115,64 +111,13 @@ impl State {
             }
         }
         if is_host {
-            room.bump(true);
+            room.bump();
         }
         Ok(Session::Legacy {
             account: grant.account,
             route: hello.id,
             port,
         })
-    }
-
-    pub fn bind_legacy(&mut self, account: &str, route: &str, id: u64, text: &str) -> Result<()> {
-        let room = self.rooms.get_mut(account).ok_or(Error(410))?;
-        let (role, tag) = text.split_once(':').ok_or(Error(403))?;
-        ensure(valid_id(tag), 403)?;
-        let pair = room.legacy.get(route).ok_or(Error(410))?;
-        ensure(
-            pair.paired()
-                && pair.identity.is_none()
-                && pair.bound.is_none()
-                && pair
-                    .host
-                    .as_ref()
-                    .is_some_and(|s| s.bind && s.port.out.id == id)
-                && pair.lease.load(Ordering::Acquire) > now(),
-            403,
-        )?;
-        let reply = match role {
-            "host" => {
-                room.legacy.get_mut(route).unwrap().identity = Some(tag.to_owned());
-                route.to_owned()
-            }
-            "tet" => {
-                let mut matches = Vec::new();
-                for (other, candidate) in &room.legacy {
-                    if candidate.paired()
-                        && candidate.identity.as_deref() == Some(tag)
-                        && self
-                            .store
-                            .authorize(route, None, None, Some(other), self.portal)?
-                            .is_some()
-                    {
-                        matches.push(other.clone());
-                    }
-                }
-                ensure(matches.len() == 1, 410)?;
-                let target = matches.pop().unwrap();
-                room.legacy.get_mut(route).unwrap().bound = Some(target.clone());
-                target
-            }
-            _ => return Err(Error(403)),
-        };
-        room.legacy[route]
-            .host
-            .as_ref()
-            .unwrap()
-            .port
-            .out
-            .text(reply);
-        Ok(())
     }
 }
 
@@ -197,16 +142,13 @@ impl Room {
                 side.port.out.close(code);
             }
             if host {
-                self.bump(true);
+                self.bump();
             }
         }
         let linked = self
             .legacy
             .iter()
-            .filter(|(_, pair)| {
-                pair.bound.as_deref() == Some(route)
-                    || (code == 4003 && pair.with_tet.as_deref() == Some(route))
-            })
+            .filter(|(_, pair)| code == 4003 && pair.with_tet.as_deref() == Some(route))
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         for id in linked {

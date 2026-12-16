@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::error::{Error, Result, ensure};
-use crate::{digest, now, random, valid_id};
+use crate::{digest, now, valid_id};
 
 const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
 const RAW_SNAPSHOT_LIMIT: usize = 12 * 1024 * 1024;
@@ -18,8 +18,7 @@ const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
 const SERVICES: &[&str] = &["host", "tet", "tools"];
 const MAX_DEVICES: i64 = 32;
 const LINK_TTL_MS: i64 = 10 * 60 * 1000;
-const TICKET_TTL_MS: i64 = 60_000;
-const RECOVERY_LOCKOUT_MS: i64 = 60 * 60 * 1000;
+const TEMPORARY_TTL_MS: i64 = 30 * 60 * 1000;
 
 const PRAGMAS: &str = "
 PRAGMA foreign_keys = ON;
@@ -37,8 +36,9 @@ CREATE TABLE IF NOT EXISTS accounts (
 );
 CREATE TABLE IF NOT EXISTS devices (
   id TEXT PRIMARY KEY, auth TEXT UNIQUE NOT NULL, publicKey TEXT NOT NULL,
-  name TEXT NOT NULL, expires INTEGER, account TEXT, manager INTEGER NOT NULL DEFAULT 0,
-  operator INTEGER NOT NULL DEFAULT 0, webOrigin TEXT,
+  expires INTEGER, account TEXT, manager INTEGER NOT NULL DEFAULT 0,
+  operator INTEGER NOT NULL DEFAULT 0, services TEXT NOT NULL DEFAULT '[]',
+  blocked INTEGER NOT NULL DEFAULT 0, temporaryUntil INTEGER,
   approvedBy TEXT, keyBox TEXT, keySender TEXT
 );
 CREATE INDEX IF NOT EXISTS membership ON devices(account);
@@ -47,62 +47,42 @@ CREATE TABLE IF NOT EXISTS routes (
   id TEXT PRIMARY KEY, host TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
   device TEXT NOT NULL, service TEXT NOT NULL, issuer TEXT NOT NULL,
   hostAuth TEXT, deviceAuth TEXT, hostBox TEXT, deviceBox TEXT,
-  pending INTEGER NOT NULL DEFAULT 0, UNIQUE(host,device,service)
+  pending INTEGER NOT NULL DEFAULT 0
 );
+CREATE UNIQUE INDEX IF NOT EXISTS unique_service ON routes(host,device,service)
+  WHERE service!='guidance';
 CREATE TRIGGER IF NOT EXISTS retire_routes AFTER DELETE ON devices BEGIN
   UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, hostBox=NULL, deviceBox=NULL
     WHERE device=OLD.id OR issuer=OLD.id;
 END;
-CREATE TABLE IF NOT EXISTS deliveries (
-  id TEXT PRIMARY KEY, sender TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-  recipient TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-  box TEXT NOT NULL, expires INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS recoveries (
-  account TEXT PRIMARY KEY REFERENCES accounts(id),
-  device TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-  proof TEXT NOT NULL, publicKey TEXT NOT NULL, box TEXT NOT NULL, keyBox TEXT NOT NULL,
-  keySender TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0, retry INTEGER NOT NULL DEFAULT 0
+DROP TABLE IF EXISTS deliveries;
+DROP TABLE IF EXISTS recoveries;
+CREATE TABLE IF NOT EXISTS vaults (
+  account TEXT PRIMARY KEY REFERENCES accounts(id), box TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS ended_sessions (
   session TEXT PRIMARY KEY, until INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS routes_device ON routes(device);
 CREATE INDEX IF NOT EXISTS routes_issuer ON routes(issuer);
-CREATE INDEX IF NOT EXISTS deliveries_recipient ON deliveries(recipient, expires);
-CREATE INDEX IF NOT EXISTS deliveries_sender ON deliveries(sender);
-CREATE INDEX IF NOT EXISTS deliveries_expires ON deliveries(expires);
-CREATE INDEX IF NOT EXISTS recoveries_device ON recoveries(device);
 CREATE INDEX IF NOT EXISTS ended_sessions_until ON ended_sessions(until);
 ";
 
-const DEVICE_COLUMNS: &str = "id, auth, publicKey, name, expires, account, manager, operator, \
-    webOrigin, approvedBy, keyBox, keySender, services, web";
-
-type Rotation<'a> = (&'a str, Vec<(&'a str, &'a str)>, Option<&'a str>);
-
-struct Ticket {
-    account: String,
-    id: String,
-    web_origin: String,
-    expires: i64,
-}
+const DEVICE_COLUMNS: &str = "id, auth, publicKey, expires, account, manager, operator, \
+    approvedBy, keyBox, keySender, services";
 
 struct DeviceRow {
     id: String,
     auth: String,
     public_key: String,
-    name: String,
     expires: Option<i64>,
     account: Option<String>,
     manager: i64,
     operator: i64,
-    web_origin: Option<String>,
     approved_by: Option<String>,
     key_box: Option<String>,
     key_sender: Option<String>,
     services: String,
-    web: i64,
 }
 
 impl DeviceRow {
@@ -111,17 +91,14 @@ impl DeviceRow {
             id: row.get(0)?,
             auth: row.get(1)?,
             public_key: row.get(2)?,
-            name: row.get(3)?,
-            expires: row.get(4)?,
-            account: row.get(5)?,
-            manager: row.get(6)?,
-            operator: row.get(7)?,
-            web_origin: row.get(8)?,
-            approved_by: row.get(9)?,
-            key_box: row.get(10)?,
-            key_sender: row.get(11)?,
-            services: row.get(12)?,
-            web: row.get(13)?,
+            expires: row.get(3)?,
+            account: row.get(4)?,
+            manager: row.get(5)?,
+            operator: row.get(6)?,
+            approved_by: row.get(7)?,
+            key_box: row.get(8)?,
+            key_sender: row.get(9)?,
+            services: row.get(10)?,
         })
     }
 
@@ -130,17 +107,14 @@ impl DeviceRow {
             "id": self.id,
             "auth": self.auth,
             "publicKey": self.public_key,
-            "name": self.name,
             "expires": self.expires,
             "account": self.account,
             "manager": self.manager,
             "operator": self.operator,
-            "webOrigin": self.web_origin,
             "approvedBy": self.approved_by,
             "keyBox": self.key_box,
             "keySender": self.key_sender,
             "services": self.services,
-            "web": self.web,
         })
     }
 }
@@ -156,7 +130,6 @@ struct DeviceCtx<'a> {
     key_box: Option<&'a str>,
     key_sender: Option<&'a str>,
     services: &'a str,
-    web: bool,
 }
 
 impl<'a> DeviceCtx<'a> {
@@ -176,7 +149,6 @@ impl<'a> DeviceCtx<'a> {
             key_box: obj.get("keyBox").and_then(Value::as_str),
             key_sender: obj.get("keySender").and_then(Value::as_str),
             services: obj.get("services").and_then(Value::as_str).unwrap_or("[]"),
-            web: flag_value(obj.get("web")),
         })
     }
 
@@ -188,32 +160,13 @@ impl<'a> DeviceCtx<'a> {
 struct RosterRow {
     id: String,
     public_key: String,
-    name: String,
     expires: Option<i64>,
     approved_by: Option<String>,
     manager: bool,
     operator: bool,
-    web_origin: Option<String>,
-    web: bool,
+    blocked: bool,
     services: String,
     sidebar: bool,
-}
-
-struct HostRow {
-    id: String,
-    name: String,
-    web_origin: String,
-}
-
-struct RecoveryRow {
-    device: String,
-    proof: String,
-    public_key: String,
-    box_data: String,
-    key_box: String,
-    key_sender: String,
-    failures: i64,
-    retry: i64,
 }
 
 struct RouteRef {
@@ -226,7 +179,6 @@ struct RouteRef {
 pub struct Store {
     pub db: Connection,
     allowed: Option<String>,
-    tickets: HashMap<String, Ticket>,
 }
 
 pub fn valid_origin(origin: &str) -> bool {
@@ -241,13 +193,6 @@ pub fn valid_origin(origin: &str) -> bool {
         "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
         _ => false,
     }
-}
-
-// Match the picker's HTTP form destinations. CSP cannot name an IPv6 literal.
-fn valid_host_origin(origin: &str) -> bool {
-    valid_origin(origin)
-        && !origin.starts_with("http://[")
-        && !origin.starts_with("https://[::ffff:")
 }
 
 fn encoded(value: &str, min: usize, max: usize) -> bool {
@@ -310,40 +255,6 @@ pub fn device_id(public_key: &str) -> Result<String> {
     Ok(digest(public_key))
 }
 
-fn is_unicode_format(c: char) -> bool {
-    matches!(
-        c as u32,
-        0xAD
-            | 0x600..=0x605
-            | 0x61C
-            | 0x6DD
-            | 0x70F
-            | 0x890..=0x891
-            | 0x8E2
-            | 0x180E
-            | 0x200B..=0x200F
-            | 0x202A..=0x202E
-            | 0x2060..=0x2064
-            | 0x2066..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0x110BD
-            | 0x110CD
-            | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0001
-            | 0xE0020..=0xE007F
-    )
-}
-
-fn valid_name(name: &str) -> bool {
-    let utf16_len = name.encode_utf16().count();
-    (1..=60).contains(&utf16_len)
-        && name.trim() == name
-        && !name.chars().any(|c| c.is_control() || is_unicode_format(c))
-}
-
 fn ct_eq(a: &str, b: &str) -> bool {
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
     if ab.len() != bb.len() {
@@ -361,16 +272,6 @@ fn flag_value(value: Option<&Value>) -> bool {
         Some(Value::Number(n)) => n.as_i64().is_some_and(|v| v != 0),
         Some(Value::Bool(b)) => *b,
         _ => false,
-    }
-}
-
-fn json_truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0 && !v.is_nan()),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(_) | Value::Object(_)) => true,
     }
 }
 
@@ -408,6 +309,46 @@ fn box_to_bytes(value: ValueRef<'_>) -> Result<Vec<u8>> {
     }
 }
 
+fn checkpoint(db: &Connection) -> Result<()> {
+    let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    ensure(busy == 0, 503)
+}
+
+// The caller holds connect.lock. Never initialize or migrate the operator's target.
+pub fn delete_account(path: &Path, origin: &str, external: &str) -> Result<()> {
+    let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let salt: String =
+        db.query_row("SELECT salt FROM installation WHERE id=1", [], |r| r.get(0))?;
+    ensure(origin == salt, 409)?;
+    db.execute_batch(PRAGMAS)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let account: String = tx.query_row(
+        "SELECT coalesce((SELECT account FROM identities WHERE external=?1),?1)",
+        [external],
+        |r| r.get(0),
+    )?;
+    let mut identities = tx.prepare(
+        "SELECT external FROM identities WHERE account=?1 UNION SELECT ?1 UNION SELECT ?2",
+    )?;
+    let until = now() + crate::clerk::DENY_MS;
+    for id in identities.query_map(params![account, external], |r| r.get::<_, String>(0))? {
+        tx.execute(
+            "INSERT OR REPLACE INTO ended_sessions(session,until) VALUES(?,?)",
+            params![crate::clerk::closed_account(&id?), until],
+        )?;
+    }
+    drop(identities);
+    // Foreign keys remove hosted routes, sync declarations, heads and all block states.
+    let devices = tx.execute("DELETE FROM devices WHERE account=?", [&account])?;
+    tx.execute("DELETE FROM identities WHERE account=?", [&account])?;
+    tx.execute("DELETE FROM vaults WHERE account=?", [&account])?;
+    tx.execute("DELETE FROM egress WHERE account=?", [&account])?;
+    let accounts = tx.execute("DELETE FROM accounts WHERE id=?", [&account])?;
+    ensure(accounts + devices > 0, 404)?;
+    tx.commit()?;
+    checkpoint(&db)
+}
+
 impl Store {
     #[cfg(test)]
     pub fn open(path: &Path, allowed: Option<String>) -> Result<Self> {
@@ -417,15 +358,10 @@ impl Store {
     pub fn reader(path: &Path, allowed: Option<String>) -> Result<Self> {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=1000;")?;
-        Ok(Self {
-            db,
-            allowed,
-            tickets: HashMap::new(),
-        })
+        Ok(Self { db, allowed })
     }
 
-    // The upgrade and the cutoff for pre-persistence web sessions must either
-    // both happen or neither happen, even on an interrupted first start.
+    // Retire old access and install the new schema in a single transaction.
     pub fn open_with<T>(
         path: &Path,
         allowed: Option<String>,
@@ -441,7 +377,27 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
+        // Older databases enforce one grant per service and pair. Guidance
+        // scopes are private and each needs its own revocable route.
+        let old_routes: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('routes') WHERE origin='u')",
+            [],
+            |row| row.get(0),
+        )?;
+        if old_routes {
+            db.execute_batch(
+                "DROP TRIGGER IF EXISTS retire_routes;
+                DROP INDEX IF EXISTS routes_device;
+                DROP INDEX IF EXISTS routes_issuer;
+                ALTER TABLE routes RENAME TO previous_routes;",
+            )?;
+        }
         db.execute_batch(SCHEMA_SQL)?;
+        if old_routes {
+            db.execute_batch("INSERT INTO routes(id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox,pending)
+                SELECT id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox,pending FROM previous_routes;
+                DROP TABLE previous_routes;")?;
+        }
         let fields = {
             let mut stmt = db.prepare("PRAGMA table_info(devices)")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
@@ -454,19 +410,54 @@ impl Store {
         if !fields.contains("services") {
             db.execute_batch("ALTER TABLE devices ADD COLUMN services TEXT NOT NULL DEFAULT '[]'")?;
         }
-        if !fields.contains("web") {
-            db.execute_batch("ALTER TABLE devices ADD COLUMN web INTEGER NOT NULL DEFAULT 0")?;
+        // The column marks the one-time cutover. Leave revocation tombstones
+        // for sleeping operators, but no old service secrets.
+        if !fields.contains("blocked") {
+            db.execute_batch("
+                ALTER TABLE devices ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;
+                UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, hostBox=NULL, deviceBox=NULL;
+                DELETE FROM devices WHERE expires IS NOT NULL;
+            ")?;
         }
-        if !fields.contains("webOrigin") {
-            db.execute_batch("ALTER TABLE devices ADD COLUMN webOrigin TEXT")?;
+        if !fields.contains("temporaryUntil") {
+            db.execute_batch("ALTER TABLE devices ADD COLUMN temporaryUntil INTEGER")?;
         }
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS temporary ON devices(temporaryUntil)
+            WHERE temporaryUntil IS NOT NULL",
+        )?;
+        db.execute("DELETE FROM devices WHERE temporaryUntil<=?", [now()])?;
+        if fields.contains("web") {
+            db.execute_batch(
+                "DELETE FROM devices WHERE web!=0; ALTER TABLE devices DROP COLUMN web;",
+            )?;
+        }
+        if fields.contains("webOrigin") {
+            db.execute_batch("ALTER TABLE devices DROP COLUMN webOrigin;")?;
+        }
+        if fields.contains("name") {
+            db.execute_batch("ALTER TABLE devices DROP COLUMN name;")?;
+        }
+        // A blocked reader still knows the current key. Only a removal with
+        // a fresh epoch may publish new sidebar data until rotation finishes.
+        db.execute_batch(
+            "
+            CREATE TRIGGER IF NOT EXISTS require_rotation BEFORE UPDATE OF box ON accounts
+            WHEN NEW.epoch=OLD.epoch AND EXISTS (
+                SELECT 1 FROM devices WHERE account=OLD.id AND blocked=1 AND keyBox IS NOT NULL
+            ) BEGIN
+                SELECT RAISE(ABORT, 'sidebar rotation required');
+            END;
+        ",
+        )?;
         let setup = install(&db, legacy)?;
         db.commit()?;
+        // Do not leave old pages containing names, origins or credentials in the WAL.
+        checkpoint(&connection)?;
         Ok((
             Self {
                 db: connection,
                 allowed,
-                tickets: HashMap::new(),
             },
             setup,
         ))
@@ -513,9 +504,10 @@ impl Store {
         }
     }
 
+    // General grants and enrollment always exclude temporary recipients.
     fn find(&self, id: &str) -> Result<Option<DeviceRow>> {
         let mut stmt = self.db.prepare_cached(&format!(
-            "SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1"
+            "SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1 AND blocked=0 AND temporaryUntil IS NULL"
         ))?;
         Ok(stmt.query_row([id], DeviceRow::from_row).optional()?)
     }
@@ -529,30 +521,9 @@ impl Store {
             .optional()?)
     }
 
-    fn recovery_of(&self, account: &str) -> Result<Option<RecoveryRow>> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT device, proof, publicKey, box, keyBox, keySender, failures, retry \
-             FROM recoveries WHERE account = ?1",
-        )?;
-        Ok(stmt
-            .query_row([account], |row| {
-                Ok(RecoveryRow {
-                    device: row.get(0)?,
-                    proof: row.get(1)?,
-                    public_key: row.get(2)?,
-                    box_data: row.get(3)?,
-                    key_box: row.get(4)?,
-                    key_sender: row.get(5)?,
-                    failures: row.get(6)?,
-                    retry: row.get(7)?,
-                })
-            })
-            .optional()?)
-    }
-
     fn roster(&self, account: &str, now_ms: i64) -> Result<Vec<RosterRow>> {
         let mut stmt = self.db.prepare_cached(
-            "SELECT id, publicKey, name, expires, approvedBy, manager, operator, webOrigin, web, \
+            "SELECT id, publicKey, expires, approvedBy, manager, operator, blocked, \
              services, keyBox IS NOT NULL AS sidebar \
              FROM devices WHERE account = ?1 AND (expires IS NULL OR expires > ?2) ORDER BY rowid",
         )?;
@@ -560,15 +531,13 @@ impl Store {
             Ok(RosterRow {
                 id: row.get(0)?,
                 public_key: row.get(1)?,
-                name: row.get(2)?,
-                expires: row.get(3)?,
-                approved_by: row.get(4)?,
-                manager: row.get::<_, i64>(5)? != 0,
-                operator: row.get::<_, i64>(6)? != 0,
-                web_origin: row.get(7)?,
-                web: row.get::<_, i64>(8)? != 0,
-                services: row.get(9)?,
-                sidebar: row.get::<_, i64>(10)? != 0,
+                expires: row.get(2)?,
+                approved_by: row.get(3)?,
+                manager: row.get(4)?,
+                operator: row.get(5)?,
+                blocked: row.get(6)?,
+                services: row.get(7)?,
+                sidebar: row.get(8)?,
             })
         })?;
         let mut out = Vec::new();
@@ -578,58 +547,17 @@ impl Store {
         Ok(out)
     }
 
-    fn host_rows(&self, account: &str) -> Result<Vec<HostRow>> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT id, name, webOrigin FROM devices \
-             WHERE account = ?1 AND operator = 1 AND expires IS NULL \
-               AND (manager = 1 OR approvedBy IS NOT NULL) AND webOrigin IS NOT NULL \
-             ORDER BY name COLLATE NOCASE, webOrigin",
-        )?;
-        let rows = stmt.query_map([account], |row| {
-            Ok(HostRow {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                web_origin: row.get(2)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let item = row?;
-            if valid_host_origin(&item.web_origin) {
-                out.push(item);
-            }
-        }
-        Ok(out)
-    }
-
-    fn host(&self, account: &str, id: &str) -> Result<Option<HostRow>> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT id, name, webOrigin FROM devices \
-             WHERE id = ?1 AND account = ?2 AND operator = 1 AND expires IS NULL \
-               AND (manager = 1 OR approvedBy IS NOT NULL) AND webOrigin IS NOT NULL",
-        )?;
-        let row = stmt
-            .query_row(params![id, account], |row| {
-                Ok(HostRow {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    web_origin: row.get(2)?,
-                })
-            })
-            .optional()?;
-        Ok(row.filter(|h| valid_host_origin(&h.web_origin)))
-    }
-
     pub fn device(&self, auth: &str) -> Result<Value> {
         self.device_at(auth, now())
     }
 
     fn device_at(&self, auth: &str, now_ms: i64) -> Result<Value> {
         let mut stmt = self.db.prepare_cached(&format!(
-            "SELECT {DEVICE_COLUMNS} FROM devices WHERE auth = ?1"
+            "SELECT {DEVICE_COLUMNS} FROM devices WHERE auth = ?1 AND blocked=0 \
+             AND (temporaryUntil IS NULL OR temporaryUntil>?2)"
         ))?;
         let row = stmt
-            .query_row([auth], DeviceRow::from_row)
+            .query_row(params![auth, now_ms], DeviceRow::from_row)
             .optional()?
             .ok_or(Error(401))?;
         ensure(row.expires.is_none_or(|e| e > now_ms), 401)?;
@@ -646,8 +574,12 @@ impl Store {
     fn link_at(&mut self, auth: &str, body: &Value, now_ms: i64) -> Result<Value> {
         let obj = body.as_object().ok_or(Error(400))?;
         let operator = opt_bool(obj, "operator", false)?;
-        let web = opt_bool(obj, "web", false)?;
-        ensure(!(web && operator), 400)?;
+        ensure(
+            !opt_bool(obj, "web", false)?
+                && !obj.contains_key("webOrigin")
+                && !obj.contains_key("temporary"),
+            400,
+        )?;
         let offered: Vec<&str> = match obj.get("services") {
             None => Vec::new(),
             Some(Value::Array(items)) => {
@@ -667,38 +599,26 @@ impl Store {
             Some(_) => return Err(Error(400)),
         };
         let published = serde_json::to_string(&offered)?;
-        let web_origin: Option<&str> = match obj.get("webOrigin") {
-            None => None,
-            Some(Value::String(origin)) => {
-                ensure(operator && valid_host_origin(origin), 400)?;
-                Some(origin.as_str())
-            }
-            Some(_) => return Err(Error(400)),
-        };
         let public_key = obj
             .get("publicKey")
             .and_then(Value::as_str)
             .ok_or(Error(400))?;
         let id = device_id(public_key)?;
-        let name = obj.get("name").and_then(Value::as_str).ok_or(Error(400))?;
-        ensure(valid_name(name), 400)?;
+        if let Some(name) = obj.get("name") {
+            let prefix = name.as_str().ok_or(Error(400))?;
+            ensure(prefix.len() >= 8 && id.starts_with(prefix), 400)?;
+        }
 
         let in_tx = !self.db.is_autocommit();
         self.run_tx(in_tx, |this| {
             this.db
                 .prepare_cached("DELETE FROM devices WHERE expires <= ?1")?
                 .execute([now_ms])?;
-            this.db
-                .prepare_cached("DELETE FROM deliveries WHERE expires <= ?1")?
-                .execute([now_ms])?;
             if let Some(prev) = this.find(&id)? {
                 ensure(
                     ct_eq(&prev.auth, auth)
                         && prev.expires.is_some_and(|e| e != 0)
-                        && prev.name == name
                         && (prev.operator != 0) == operator
-                        && prev.web_origin.as_deref() == web_origin
-                        && (prev.web != 0) == web
                         && prev.services == published,
                     409,
                 )?;
@@ -713,56 +633,15 @@ impl Store {
             let changes = this
                 .db
                 .prepare_cached(
-                    "INSERT OR IGNORE INTO devices(id,auth,publicKey,name,expires,operator,webOrigin,web,services) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    "INSERT OR IGNORE INTO devices(id,auth,publicKey,expires,operator,services) \
+                     VALUES (?1,?2,?3,?4,?5,?6)",
                 )?
                 .execute(params![
-                    &id,
-                    auth,
-                    public_key,
-                    name,
-                    expires,
-                    i64::from(operator),
-                    web_origin,
-                    i64::from(web),
-                    &published,
+                    &id, auth, public_key, expires, operator, &published
                 ])?;
             ensure(changes > 0, 409)?;
             Ok(json!({ "id": id, "expires": expires }))
         })
-    }
-
-    pub fn hosts(&self, account: &str) -> Result<Value> {
-        self.check_allowed(account)?;
-        let items: Vec<Value> = self
-            .host_rows(account)?
-            .into_iter()
-            .map(|row| json!({ "id": row.id, "name": row.name, "webOrigin": row.web_origin }))
-            .collect();
-        Ok(Value::Array(items))
-    }
-
-    pub fn open_host(&mut self, account: &str, id: &str) -> Result<Value> {
-        self.open_host_at(account, id, now())
-    }
-
-    fn open_host_at(&mut self, account: &str, id: &str, now_ms: i64) -> Result<Value> {
-        self.check_allowed(account)?;
-        let target = self.host(account, id)?.ok_or(Error(404))?;
-        self.tickets.retain(|_, entry| entry.expires > now_ms);
-        ensure(self.tickets.len() < 1000, 429)?;
-        let ticket = random();
-        let web_origin = target.web_origin;
-        self.tickets.insert(
-            digest(&ticket),
-            Ticket {
-                account: account.to_owned(),
-                id: id.to_owned(),
-                web_origin: web_origin.clone(),
-                expires: now_ms + TICKET_TTL_MS,
-            },
-        );
-        Ok(json!({ "ticket": ticket, "webOrigin": web_origin }))
     }
 
     pub fn identify(&mut self, id: &str, account: &str) -> Result<()> {
@@ -794,43 +673,87 @@ impl Store {
         })
     }
 
-    pub fn check_web(&self, id: &str, account: &str) -> Result<()> {
-        self.check_web_at(id, account, now())
+    pub fn fleet(&self, account: &str, online: impl Fn(&str) -> bool) -> Result<Value> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT id, blocked FROM devices WHERE account=?1 AND (expires IS NULL OR expires>?2)
+             AND (temporaryUntil IS NULL OR temporaryUntil>?2) ORDER BY rowid",
+        )?;
+        let devices = stmt
+            .query_map(params![account, now()], |r| {
+                let id: String = r.get(0)?;
+                let blocked: bool = r.get(1)?;
+                Ok(json!({"id": id, "blocked": blocked, "online": !blocked && online(&id)}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"devices": devices}))
     }
 
-    fn check_web_at(&self, id: &str, account: &str, now_ms: i64) -> Result<()> {
-        self.check_allowed(account)?;
-        let row = self.find(id)?.ok_or(Error(410))?;
-        ensure(row.expires.is_none_or(|e| e > now_ms), 410)?;
-        ensure(row.web != 0 && row.account.as_deref() == Some(account), 403)?;
+    pub fn expire_temporary(&self, time: i64) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .db
+            .prepare_cached("DELETE FROM devices WHERE temporaryUntil<=? RETURNING account")?;
+        Ok(stmt
+            .query_map([time], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Called on the writer inside the same transaction that stops forwarding.
+    pub fn block(&self, account: &str, id: &str) -> Result<()> {
+        let count = self.db.execute(
+            "UPDATE devices SET blocked=1, manager=0, expires=NULL, temporaryUntil=NULL
+             WHERE account=? AND id=? AND (expires IS NULL OR expires>?)",
+            params![account, id, now()],
+        )?;
+        ensure(count == 1, 404)?;
+        self.db.execute(
+            "UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, hostBox=NULL, deviceBox=NULL
+             WHERE host=?1 OR device=?1 OR issuer=?1",
+            [id],
+        )?;
         Ok(())
     }
 
-    pub fn web_grants(&self, account: &str) -> Result<Vec<Value>> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT r.id AS source, r.host, r.service, h.publicKey FROM routes r \
-             JOIN devices h ON h.id=r.host JOIN devices d ON d.id=r.device \
-             JOIN devices m ON m.id=r.issuer \
-             WHERE h.account=?1 AND d.account=h.account AND m.account=h.account \
-               AND h.operator=1 AND h.approvedBy=m.id AND m.manager=1 AND d.web=1 \
-               AND h.expires IS NULL AND d.expires IS NULL AND m.expires IS NULL \
-               AND r.pending=0 AND r.service IN ('host','tet') \
-               AND (?2 IS NULL OR h.account=?2) \
-             ORDER BY r.rowid",
-        )?;
-        let rows = stmt.query_map(params![account, self.allowed.as_deref()], |row| {
-            Ok(json!({
-                "source": row.get::<_, String>(0)?,
-                "host": row.get::<_, String>(1)?,
-                "service": row.get::<_, String>(2)?,
-                "publicKey": row.get::<_, String>(3)?,
-            }))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+    pub fn vault(&self, d: &Value, body: &Value) -> Result<Value> {
+        let account = d["account"].as_str().ok_or(Error(403))?;
+        let fields = body.as_object().ok_or(Error(400))?;
+        if fields.is_empty() {
+            let sealed = self
+                .db
+                .query_row("SELECT box FROM vaults WHERE account=?", [account], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            return Ok(json!({"box": sealed}));
         }
-        Ok(out)
+        ensure(d["expires"].is_null() && d["manager"] == 1, 403)?;
+        let sealed = body["box"].as_str().ok_or(Error(400))?;
+        ensure(encoded(sealed, 40, 64 * 1024), 400)?;
+        if let Some(previous) = fields.get("previous") {
+            let hash = previous.as_str().ok_or(Error(400))?;
+            ensure(fields.len() == 2 && valid_id(hash), 400)?;
+            // Compare the exact ciphertext read by the unlocking client.
+            // No host identity, passphrase or cleartext revision is needed.
+            let old: String = self
+                .db
+                .query_row("SELECT box FROM vaults WHERE account=?", [account], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .ok_or(Error(409))?;
+            ensure(digest(&old) == hash, 409)?;
+            let changed = self.db.execute(
+                "UPDATE vaults SET box=? WHERE account=? AND box=?",
+                params![sealed, account, old],
+            )?;
+            ensure(changed == 1, 409)?;
+        } else {
+            ensure(fields.len() == 1, 400)?;
+            self.db.execute(
+                "INSERT INTO vaults(account,box) VALUES(?,?)",
+                [account, sealed],
+            )?;
+        }
+        Ok(Value::Null)
     }
 
     pub fn authorize(
@@ -838,38 +761,7 @@ impl Store {
         id: &str,
         hash: Option<&str>,
         with_tet: Option<&str>,
-        web_host: Option<&str>,
-        native_only: bool,
     ) -> Result<Option<&'static str>> {
-        if native_only {
-            let is_web = self
-                .db
-                .prepare_cached(
-                    "SELECT 1 FROM routes r JOIN devices d ON d.id=r.device WHERE r.id=?1 AND d.web=1",
-                )?
-                .query_row([id], |_| Ok(()))
-                .optional()?
-                .is_some();
-            if is_web {
-                return Ok(None);
-            }
-        }
-        if let Some(wh) = web_host {
-            let ok = self
-                .db
-                .prepare_cached(
-                    "SELECT 1 FROM routes t JOIN routes h ON h.device=t.device AND h.issuer=t.issuer \
-                     JOIN devices d ON d.id=t.device \
-                     WHERE t.id=?1 AND t.service='tet' AND h.id=?2 AND h.service='host' \
-                       AND h.pending=0 AND d.web=1 AND d.expires IS NULL",
-                )?
-                .query_row(params![id, wh], |_| Ok(()))
-                .optional()?
-                .is_some();
-            if !ok {
-                return Ok(None);
-            }
-        }
         if let Some(wt) = with_tet {
             let ok = self
                 .db
@@ -888,9 +780,11 @@ impl Store {
             .db
             .prepare_cached(
                 "SELECT r.hostAuth, r.deviceAuth FROM routes r JOIN devices h ON h.id=r.host \
-                 WHERE r.id=?1 AND r.pending=0 AND (?2 IS NULL OR h.account=?2)",
+                 JOIN devices d ON d.id=r.device \
+                 WHERE r.id=?1 AND r.pending=0 AND (?2 IS NULL OR h.account=?2) \
+                 AND (d.temporaryUntil IS NULL OR d.temporaryUntil>?3)",
             )?
-            .query_row(params![id, self.allowed.as_deref()], |row| {
+            .query_row(params![id, self.allowed.as_deref(), now()], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .optional()?;
@@ -1019,7 +913,6 @@ impl Store {
                 self.start(&ctx, body, in_tx)?;
                 return Ok(Value::Null);
             }
-            "recover" => return self.recover(&ctx, body, now_ms, in_tx),
             _ => {}
         }
 
@@ -1027,11 +920,6 @@ impl Store {
         let account = ctx.account.ok_or(Error(403))?;
 
         match action {
-            "recovery" => {
-                self.replace_recovery(&ctx, account, body, in_tx)?;
-                Ok(Value::Null)
-            }
-            "redeem" => self.redeem(&ctx, account, body, now_ms),
             "approve" => {
                 self.approve(&ctx, account, body, now_ms, in_tx)?;
                 Ok(Value::Null)
@@ -1082,21 +970,16 @@ impl Store {
                         this.db
                             .prepare_cached(
                                 "UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, \
-                                 hostBox=NULL, deviceBox=NULL WHERE id=?1",
+                                 hostBox=NULL, deviceBox=NULL WHERE id=?1 OR (
+                                   service='guidance' AND host=?2 AND device=?3 AND EXISTS (
+                                     SELECT 1 FROM routes t JOIN devices d ON d.id=t.device
+                                     WHERE t.id=?1 AND t.service='tet' AND d.temporaryUntil IS NOT NULL
+                                   ))",
                             )?
-                            .execute([&route.id])?;
+                            .execute(params![&route.id, &route.host, &route.device])?;
                     }
                     Ok(())
                 })?;
-                Ok(Value::Null)
-            }
-            "accept" => {
-                let obj = body.as_object().ok_or(Error(400))?;
-                let delivery_id = obj.get("id").and_then(Value::as_str).ok_or(Error(400))?;
-                ensure(valid_id(delivery_id), 400)?;
-                self.db
-                    .prepare_cached("DELETE FROM deliveries WHERE id=?1 AND recipient=?2")?
-                    .execute(params![delivery_id, ctx.id])?;
                 Ok(Value::Null)
             }
             "read" | "write" => {
@@ -1176,22 +1059,25 @@ impl Store {
         };
         let current = self.state(account)?;
         if ctx.is_pending() {
-            return if current.is_some() {
-                Ok(json!({
-                    "status": "pending",
-                    "recovery": self.recovery_of(account)?.is_some(),
-                }))
-            } else {
-                Ok(json!({ "status": "first" }))
-            };
+            return Ok(json!({ "status": if current.is_some() { "pending" } else { "first" } }));
         }
 
+        let routes = self.routes(ctx, account)?;
         let mut devices = Vec::new();
+        let mut sync_available = false;
         for row in self.roster(account, now_ms)? {
+            if ctx.approved_by == Some(&row.id) && row.manager && row.sidebar && !row.blocked {
+                sync_available = true;
+            }
             let visible = ctx.manager
                 || row.id == ctx.id
                 || (ctx.key_box.is_some() && row.sidebar)
-                || (ctx.operator && ctx.approved_by == Some(row.id.as_str()));
+                || (ctx.operator
+                    && (ctx.approved_by == Some(row.id.as_str())
+                        || (row.blocked
+                            && routes
+                                .iter()
+                                .any(|r| r["device"] == row.id || r["host"] == row.id))));
             if !visible {
                 continue;
             }
@@ -1199,46 +1085,26 @@ impl Store {
             devices.push(json!({
                 "id": row.id,
                 "publicKey": row.public_key,
-                "name": row.name,
+                "name": row.id.get(..12).ok_or(Error(500))?,
                 "pending": row.expires.is_some(),
                 "sidebar": row.sidebar,
                 "manager": row.manager,
                 "operator": row.operator,
                 "approvedBy": row.approved_by,
-                "webOrigin": row.web_origin,
+                "blocked": row.blocked,
                 "services": services,
-                "web": row.web,
             }));
         }
 
-        let grants = {
-            let mut stmt = self.db.prepare_cached(
-                "SELECT g.id, g.box, s.publicKey AS sender FROM deliveries g \
-                 JOIN devices s ON s.id = g.sender WHERE recipient = ?1 AND g.expires > ?2",
-            )?;
-            let rows = stmt.query_map(params![ctx.id, now_ms], |row| {
-                Ok(json!({
-                    "id": row.get::<_, String>(0)?,
-                    "box": row.get::<_, String>(1)?,
-                    "sender": row.get::<_, String>(2)?,
-                }))
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            out
-        };
-
-        let saved = self.recovery_of(account)?;
-        let routes = self.routes(ctx, account)?;
         let mut map = Map::new();
         map.insert("status".into(), json!("connected"));
         map.insert("manager".into(), json!(ctx.manager));
         map.insert("devices".into(), Value::Array(devices));
-        map.insert("grants".into(), Value::Array(grants));
         map.insert("routes".into(), Value::Array(routes));
-        map.insert("recovery".into(), json!(saved.is_some()));
+        if sync_available && !ctx.operator && ctx.key_box.is_none() && self.find(ctx.id)?.is_some()
+        {
+            map.insert("syncAvailable".into(), json!(true));
+        }
         if ctx.operator {
             map.insert("accountId".into(), json!(account));
         }
@@ -1251,16 +1117,13 @@ impl Store {
                 "key".into(),
                 json!({ "box": key_box, "sender": ctx.key_sender }),
             );
-            if let Some(ref rec) = saved {
-                map.insert("recoveryKey".into(), json!(rec.public_key));
-            }
         }
         Ok(Value::Object(map))
     }
 
     fn start(&mut self, ctx: &DeviceCtx<'_>, body: &Value, in_tx: bool) -> Result<()> {
         let obj = body.as_object().ok_or(Error(400))?;
-        ensure(!ctx.web && ctx.services == "[]", 403)?;
+        ensure(ctx.services == "[]", 403)?;
         let box_val = obj.get("box");
         let key_val = obj.get("key");
         let sidebar = box_val.is_some() || key_val.is_some();
@@ -1308,41 +1171,16 @@ impl Store {
         })
     }
 
-    fn redeem(
-        &mut self,
-        ctx: &DeviceCtx<'_>,
-        account: &str,
-        body: &Value,
-        now_ms: i64,
-    ) -> Result<Value> {
-        let obj = body.as_object().ok_or(Error(400))?;
-        ensure(obj.len() == 2, 400)?;
-        let ticket = obj
-            .get("ticket")
-            .and_then(Value::as_str)
-            .ok_or(Error(400))?;
-        let web_origin = obj
-            .get("webOrigin")
-            .and_then(Value::as_str)
-            .ok_or(Error(400))?;
-        ensure(valid_id(ticket) && valid_host_origin(web_origin), 400)?;
-        let hash = digest(ticket);
-        let valid_entry = self.tickets.get(&hash).is_some_and(|entry| {
-            entry.expires > now_ms
-                && entry.id == ctx.id
-                && entry.account == account
-                && entry.web_origin == web_origin
-        });
-        ensure(valid_entry, 403)?;
-        let live_origin = self.host(account, ctx.id)?.map(|h| h.web_origin);
-        ensure(live_origin.as_deref() == Some(web_origin), 403)?;
-        self.tickets.remove(&hash);
-        Ok(json!({ "accountId": account }))
-    }
-
     fn add_route_inner(&mut self, ctx: &DeviceCtx<'_>, account: &str, r: &Value) -> Result<()> {
         let ro = r.as_object().ok_or(Error(400))?;
-        ensure(ctx.manager, 400)?;
+        ensure(
+            ctx.manager
+                && !ro.contains_key("grant")
+                && !ro.contains_key("temporary")
+                && !ro.contains_key("web")
+                && !ro.contains_key("webOrigin"),
+            400,
+        )?;
         let id = ro.get("id").and_then(Value::as_str).ok_or(Error(400))?;
         let host_id = ro.get("host").and_then(Value::as_str).ok_or(Error(400))?;
         let device_id_str = ro.get("device").and_then(Value::as_str).ok_or(Error(400))?;
@@ -1366,6 +1204,8 @@ impl Store {
             .get("deviceBox")
             .and_then(Value::as_str)
             .ok_or(Error(400))?;
+        let guidance = service == "guidance";
+        let limit = if guidance { 8192 } else { 2048 };
         ensure(
             valid_id(id)
                 && valid_id(host_id)
@@ -1374,26 +1214,65 @@ impl Store {
                 && valid_id(device_auth)
                 && host_id != device_id_str
                 && host_auth != device_auth
-                && SERVICES.contains(&service)
-                && encoded(host_box, 80, 2048)
-                && encoded(device_box, 80, 2048),
+                && (guidance || SERVICES.contains(&service))
+                && encoded(host_box, 80, limit)
+                && encoded(device_box, 80, limit),
             400,
         )?;
 
         let host = self.find(host_id)?.ok_or(Error(403))?;
-        let client = self.find(device_id_str)?.ok_or(Error(403))?;
+        // A tab can add a Space only under its original, still live Tet route.
+        let client = if let Some(parent) = ro.get("tetRouteId") {
+            let parent = parent.as_str().ok_or(Error(400))?;
+            ensure(guidance && valid_id(parent), 400)?;
+            self.db
+                .prepare_cached(&format!(
+                    "SELECT {DEVICE_COLUMNS} FROM devices WHERE id=?1 AND blocked=0
+                     AND temporaryUntil>?2 AND approvedBy=?3 AND operator=0 AND EXISTS (
+                       SELECT 1 FROM routes WHERE id=?4 AND host=?5 AND device=?1
+                       AND issuer=?3 AND service='tet' AND pending=0
+                     )"
+                ))?
+                .query_row(
+                    params![device_id_str, now(), ctx.id, parent, host_id],
+                    DeviceRow::from_row,
+                )
+                .optional()?
+        } else {
+            self.find(device_id_str)?
+        }
+        .ok_or(Error(403))?;
         let host_services: Vec<String> = serde_json::from_str(&host.services)?;
         ensure(
             host.account.as_deref() == Some(account)
                 && host.operator != 0
                 && host.expires.is_none()
                 && host.approved_by.as_deref() == Some(ctx.id)
-                && host_services.iter().any(|s| s == service)
+                && host_services
+                    .iter()
+                    .any(|s| s == if guidance { "tet" } else { service })
                 && client.account.as_deref() == Some(account)
                 && client.expires.is_none(),
             403,
         )?;
-        if service == "tools" {
+        if guidance {
+            ensure(!ro.contains_key("guidance"), 400)?;
+            let count: i64 = self.db.query_row(
+                "SELECT COUNT(*) FROM routes r JOIN devices h ON h.id=r.host
+                 WHERE h.account=? AND r.service='guidance'",
+                [account],
+                |r| r.get(0),
+            )?;
+            ensure(count < 128, 429)?;
+            if client.operator != 0 {
+                let offers: Vec<String> = serde_json::from_str(&client.services)?;
+                ensure(
+                    client.approved_by.as_deref() == Some(ctx.id)
+                        && offers.iter().any(|s| s == "tools"),
+                    403,
+                )?;
+            }
+        } else if service == "tools" {
             let client_services: Vec<String> = serde_json::from_str(&client.services)?;
             ensure(
                 client.operator != 0
@@ -1406,7 +1285,7 @@ impl Store {
         }
 
         let home = match service {
-            "tet" => Some(host_id),
+            "tet" | "guidance" => Some(host_id),
             "tools" => Some(device_id_str),
             _ => None,
         };
@@ -1416,7 +1295,7 @@ impl Store {
                 .prepare_cached(
                     "SELECT 1 FROM routes r JOIN devices h ON h.id=r.host \
                      WHERE h.account=?1 AND r.pending=0 \
-                       AND ((r.service='tet' AND r.host!=?2) OR (r.service='tools' AND r.device!=?2))",
+                       AND ((r.service IN ('tet','guidance') AND r.host!=?2) OR (r.service='tools' AND r.device!=?2))",
                 )?
                 .query_row(params![account, home_id], |_| Ok(()))
                 .optional()?
@@ -1454,7 +1333,12 @@ impl Store {
         in_tx: bool,
     ) -> Result<()> {
         let obj = body.as_object().ok_or(Error(400))?;
+        ensure(ctx.manager && !obj.contains_key("grant"), 403)?;
+        let id = obj.get("id").and_then(Value::as_str).ok_or(Error(400))?;
+        let trust_operator = opt_bool(obj, "trustOperator", false)?;
+        let has_key = obj.contains_key("key");
         let manager = opt_bool(obj, "manager", false)?;
+        let temporary = opt_bool(obj, "temporary", false)?;
         let routes: &[Value] = match obj.get("routes") {
             None => &[],
             Some(Value::Array(items)) => {
@@ -1464,29 +1348,23 @@ impl Store {
             Some(_) => return Err(Error(400)),
         };
 
-        // A server approved by a browser can deliver its own encrypted invitations
-        // only to that browser. It never needs a sidebar key or management rights.
-        let id_opt = obj.get("id").and_then(Value::as_str);
-        let supplying =
-            ctx.operator && !ctx.manager && ctx.approved_by.is_some() && ctx.approved_by == id_opt;
-        ensure(ctx.manager || supplying, 403)?;
-
-        let trust_val = obj.get("trustOperator");
-        let trust_is_true = trust_val == Some(&Value::Bool(true));
-        let trust_truthy = json_truthy(trust_val);
-        let trust_bool = match trust_val {
-            None => Some(false),
-            Some(Value::Bool(b)) => Some(*b),
-            Some(_) => None,
-        };
-        let has_grant = json_truthy(obj.get("grant"));
-        let has_key = json_truthy(obj.get("key"));
-
-        let id = id_opt.ok_or(Error(400))?;
+        if temporary {
+            ensure(
+                !manager
+                    && !trust_operator
+                    && !has_key
+                    && !routes.is_empty()
+                    && routes
+                        .iter()
+                        .all(|r| r["service"] == "tet" || r["service"] == "host"),
+                403,
+            )?;
+        }
         ensure(
             valid_id(id)
                 && id != ctx.id
-                && (has_grant || has_key || trust_is_true || manager || !routes.is_empty()),
+                && (has_key || trust_operator || manager || !routes.is_empty())
+                && routes.iter().all(|r| r["host"] == id || r["device"] == id),
             400,
         )?;
 
@@ -1497,36 +1375,25 @@ impl Store {
                     && other.expires.is_none_or(|e| e > now_ms),
                 404,
             )?;
-            if supplying {
+            // After pairing, only the original approver may add a missing
+            // sidebar key. Never repeat enrollment or change service grants.
+            if other.expires.is_none() {
                 ensure(
-                    other.manager != 0
-                        && other.expires.is_none()
-                        && has_grant
-                        && !has_key
-                        && !trust_truthy
+                    has_key
+                        && other.key_box.is_none()
+                        && other.approved_by.as_deref() == Some(ctx.id)
+                        && other.operator == 0
                         && !manager
+                        && !trust_operator
                         && routes.is_empty(),
-                    403,
-                )?;
-            } else {
-                ensure(other.expires.is_some_and(|e| e != 0), 409)?;
-                let other_operator = other.operator != 0;
-                ensure(
-                    trust_bool == Some(other_operator)
-                        && (!other_operator || (!has_grant && !has_key && !manager)),
-                    403,
-                )?;
-                ensure(other.web == 0 || (!has_key && !has_grant && !manager), 403)?;
-                ensure(
-                    routes.iter().all(|r| {
-                        r.as_object().is_some_and(|ro| {
-                            ro.get("host").and_then(Value::as_str) == Some(id)
-                                || ro.get("device").and_then(Value::as_str) == Some(id)
-                        })
-                    }),
-                    400,
+                    409,
                 )?;
             }
+            ensure(
+                trust_operator == (other.operator != 0)
+                    && (!trust_operator || (!has_key && !manager)),
+                403,
+            )?;
 
             let key_pair = if has_key {
                 ensure(ctx.key_box.is_some() && other.key_box.is_none(), 403)?;
@@ -1544,43 +1411,7 @@ impl Store {
                 None
             };
 
-            let grant_pair = if has_grant {
-                let grant_obj = obj
-                    .get("grant")
-                    .and_then(Value::as_object)
-                    .ok_or(Error(400))?;
-                let gid = grant_obj
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or(Error(400))?;
-                let gbox = grant_obj
-                    .get("box")
-                    .and_then(Value::as_str)
-                    .ok_or(Error(400))?;
-                ensure(valid_id(gid) && encoded(gbox, 48, 65536), 400)?;
-                let count: i64 = this
-                    .db
-                    .prepare_cached(
-                        "SELECT COUNT(*) FROM deliveries WHERE recipient=?1 AND expires>?2",
-                    )?
-                    .query_row(params![id, now_ms], |row| row.get(0))?;
-                ensure(count < MAX_DEVICES, 429)?;
-                Some((gid, gbox))
-            } else {
-                None
-            };
-
-            if let Some((gid, gbox)) = grant_pair {
-                let changes = this
-                    .db
-                    .prepare_cached(
-                        "INSERT OR IGNORE INTO deliveries(id,sender,recipient,box,expires) \
-                         VALUES(?1,?2,?3,?4,?5)",
-                    )?
-                    .execute(params![gid, ctx.id, id, gbox, now_ms + LINK_TTL_MS])?;
-                ensure(changes > 0, 409)?;
-            }
-            if other.expires.is_some_and(|e| e != 0) {
+            if other.expires.is_some() {
                 this.db
                     .prepare_cached(
                         "UPDATE devices SET expires=NULL, approvedBy=?1, manager=?2 WHERE id=?3",
@@ -1589,6 +1420,12 @@ impl Store {
             }
             for route in routes {
                 this.add_route_inner(ctx, account, route)?;
+            }
+            if temporary {
+                this.db.execute(
+                    "UPDATE devices SET temporaryUntil=? WHERE id=?",
+                    params![now_ms + TEMPORARY_TTL_MS, id],
+                )?;
             }
             if let Some((k, b)) = key_pair {
                 this.db
@@ -1612,19 +1449,19 @@ impl Store {
     ) -> Result<()> {
         let obj = body.as_object().ok_or(Error(400))?;
         let id = obj.get("id").and_then(Value::as_str).ok_or(Error(400))?;
-        ensure(valid_id(id), 400)?;
-        ensure(ctx.manager || id == ctx.id, 403)?;
+        ensure(valid_id(id) && !obj.contains_key("recovery"), 400)?;
 
         self.run_tx(in_tx, |this| {
             let active = this.roster(account, now_ms)?;
             let victim = active.iter().find(|row| row.id == id).ok_or(Error(404))?;
+            let rotating = victim.blocked && victim.sidebar && ctx.key_box.is_some();
+            ensure(ctx.manager || id == ctx.id || rotating, 403)?;
             let remaining: Vec<&RosterRow> = active
                 .iter()
-                .filter(|row| row.id != id && row.expires.is_none())
+                .filter(|row| row.id != id && row.expires.is_none() && !row.blocked)
                 .collect();
-            ensure(remaining.iter().any(|row| row.manager), 409)?;
+            ensure(!victim.manager || remaining.iter().any(|row| row.manager), 409)?;
 
-            let mut rotation: Option<Rotation<'_>> = None;
             if victim.sidebar {
                 ensure(ctx.key_box.is_some(), 403)?;
                 let box_str = obj.get("box").and_then(Value::as_str).ok_or(Error(400))?;
@@ -1660,35 +1497,10 @@ impl Store {
                 let (cur_rev, _) = this.state(account)?.ok_or(Error(409))?;
                 ensure(obj.get("revision").and_then(Value::as_i64) == Some(cur_rev), 409)?;
 
-                // A rotation also wraps the new key to the recovery key. Removing the
-                // device that created it deletes it through the foreign key instead.
-                let saved = this.recovery_of(account)?;
-                let rewrap_box = match saved {
-                    Some(ref rec) if rec.device != id => {
-                        let rec_obj = obj
-                            .get("recovery")
-                            .and_then(Value::as_object)
-                            .ok_or(Error(409))?;
-                        let rec_id = rec_obj
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .ok_or(Error(409))?;
-                        let rec_box = rec_obj
-                            .get("box")
-                            .and_then(Value::as_str)
-                            .ok_or(Error(409))?;
-                        ensure(
-                            rec_id == digest(&rec.public_key) && valid_key_box(rec_box),
-                            409,
-                        )?;
-                        Some(rec_box)
-                    }
-                    _ => None,
-                };
-                rotation = Some((box_str, updates, rewrap_box));
-            }
-
-            if let Some((box_str, updates, rewrap_box)) = rotation {
+                this.db.execute(
+                    "UPDATE devices SET keyBox=NULL,keySender=NULL WHERE account=? AND blocked=1",
+                    [account],
+                )?;
                 for (reader_id, kb) in updates {
                     this.db
                         .prepare_cached(
@@ -1701,181 +1513,17 @@ impl Store {
                         "UPDATE accounts SET revision=revision+1, epoch=epoch+1, box=?1 WHERE id=?2",
                     )?
                     .execute(params![box_str, account])?;
-                if let Some(rec_box) = rewrap_box {
-                    this.db
-                        .prepare_cached(
-                            "UPDATE recoveries SET keyBox=?1, keySender=?2 WHERE account=?3",
-                        )?
-                        .execute(params![rec_box, ctx.public_key, account])?;
-                }
             }
             this.db
                 .prepare_cached(
-                    "DELETE FROM devices WHERE account=?1 AND operator=1 AND approvedBy=?2",
+                    "DELETE FROM devices WHERE account=?1 AND operator=1 AND approvedBy=?2 AND blocked=0",
                 )?
                 .execute(params![account, id])?;
             this.db
                 .prepare_cached("DELETE FROM devices WHERE id=?1 AND account=?2")?
                 .execute(params![id, account])?;
             Ok(())
-        })?;
-
-        // Removing a manager also removes its operators. Re-enrollment can reuse a public key.
-        let published: HashSet<String> =
-            self.host_rows(account)?.into_iter().map(|h| h.id).collect();
-        self.tickets
-            .retain(|_, entry| entry.account != account || published.contains(&entry.id));
-        Ok(())
-    }
-
-    // An independent recovery key restores the sidebar and device management on
-    // a new device after the trusted ones are lost. Signing in to the account
-    // binds that device, and the key is the second condition.
-    fn replace_recovery(
-        &mut self,
-        ctx: &DeviceCtx<'_>,
-        account: &str,
-        body: &Value,
-        in_tx: bool,
-    ) -> Result<()> {
-        let obj = body.as_object().ok_or(Error(400))?;
-        ensure(ctx.manager && ctx.key_box.is_some(), 403)?;
-        let proof = obj.get("proof").and_then(Value::as_str).ok_or(Error(400))?;
-        let public_key = obj
-            .get("publicKey")
-            .and_then(Value::as_str)
-            .ok_or(Error(400))?;
-        let private_key = obj
-            .get("privateKey")
-            .and_then(Value::as_str)
-            .ok_or(Error(400))?;
-        let key = obj.get("key").and_then(Value::as_str).ok_or(Error(400))?;
-        let box_str = obj.get("box").and_then(Value::as_str).ok_or(Error(400))?;
-        let previous: Option<&str> = match obj.get("previous") {
-            Some(Value::Null) => None,
-            Some(Value::String(s)) if valid_id(s) => Some(s.as_str()),
-            _ => return Err(Error(400)),
-        };
-        ensure(valid_id(proof), 400)?;
-        device_id(public_key)?;
-        ensure(
-            encoded(private_key, 80, 8192) && valid_key_box(key) && valid_snapshot(box_str),
-            400,
-        )?;
-
-        self.run_tx(in_tx, |this| {
-            let (cur_rev, cur_epoch) = this.state(account)?.ok_or(Error(409))?;
-            let saved = this.recovery_of(account)?;
-            let expected_prev = saved.as_ref().map(|s| digest(&s.public_key));
-            ensure(
-                obj.get("epoch").and_then(Value::as_i64) == Some(cur_epoch)
-                    && obj.get("revision").and_then(Value::as_i64) == Some(cur_rev)
-                    && expected_prev.as_deref() == previous,
-                409,
-            )?;
-            this.db
-                .prepare_cached("UPDATE accounts SET revision=revision+1, box=?1 WHERE id=?2")?
-                .execute(params![box_str, account])?;
-            this.db
-                .prepare_cached(
-                    "INSERT OR REPLACE INTO recoveries(account,device,proof,publicKey,box,keyBox,keySender) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                )?
-                .execute(params![
-                    account,
-                    ctx.id,
-                    digest(proof),
-                    public_key,
-                    private_key,
-                    key,
-                    ctx.public_key,
-                ])?;
-            Ok(())
         })
-    }
-
-    // Without a key, a correct proof returns the sealed material. With one, the
-    // pending device joins as a manager and reader and the recovery key is spent.
-    // Recovery restores no host session, invitation or operator.
-    fn recover(
-        &mut self,
-        ctx: &DeviceCtx<'_>,
-        body: &Value,
-        now_ms: i64,
-        in_tx: bool,
-    ) -> Result<Value> {
-        let obj = body.as_object().ok_or(Error(400))?;
-        let account = ctx.account.ok_or(Error(403))?;
-        ensure(ctx.is_pending() && !ctx.web && ctx.services == "[]", 403)?;
-        let proof = obj.get("proof").and_then(Value::as_str).ok_or(Error(400))?;
-        ensure(valid_id(proof), 400)?;
-
-        let saved = self.recovery_of(account)?.ok_or(Error(404))?;
-        ensure(saved.retry <= now_ms, 429)?;
-        if !ct_eq(&digest(proof), &saved.proof) {
-            // Five wrong keys per account, then one attempt an hour.
-            let failures = saved.failures + 1;
-            let retry = if failures >= 5 {
-                now_ms + RECOVERY_LOCKOUT_MS
-            } else {
-                0
-            };
-            self.db
-                .prepare_cached("UPDATE recoveries SET failures=?1, retry=?2 WHERE account=?3")?
-                .execute(params![failures, retry, account])?;
-            return Err(Error(403));
-        }
-        if saved.failures != 0 {
-            self.db
-                .prepare_cached("UPDATE recoveries SET failures=0, retry=0 WHERE account=?1")?
-                .execute([account])?;
-        }
-
-        let (cur_rev, cur_epoch) = self.state(account)?.ok_or(Error(500))?;
-        let Some(key_val) = obj.get("key") else {
-            let cur_box = self
-                .db
-                .prepare_cached("SELECT box FROM accounts WHERE id=?1")?
-                .query_row([account], |row| Ok(box_to_base64url(row.get_ref(0)?)))??;
-            return Ok(json!({
-                "revision": cur_rev,
-                "epoch": cur_epoch,
-                "box": cur_box,
-                "recovery": {
-                    "publicKey": saved.public_key,
-                    "box": saved.box_data,
-                },
-                "key": {
-                    "sender": saved.key_sender,
-                    "box": saved.key_box,
-                },
-            }));
-        };
-
-        let key = key_val.as_str().ok_or(Error(400))?;
-        let box_str = obj.get("box").and_then(Value::as_str).ok_or(Error(400))?;
-        ensure(valid_key_box(key) && valid_snapshot(box_str), 400)?;
-        ensure(
-            obj.get("epoch").and_then(Value::as_i64) == Some(cur_epoch)
-                && obj.get("revision").and_then(Value::as_i64) == Some(cur_rev),
-            409,
-        )?;
-
-        self.run_tx(in_tx, |this| {
-            this.db
-                .prepare_cached("UPDATE accounts SET revision=revision+1, box=?1 WHERE id=?2")?
-                .execute(params![box_str, account])?;
-            this.db
-                .prepare_cached(
-                    "UPDATE devices SET expires=NULL, manager=1, keyBox=?1, keySender=?2 WHERE id=?3",
-                )?
-                .execute(params![key, ctx.public_key, ctx.id])?;
-            this.db
-                .prepare_cached("DELETE FROM recoveries WHERE account=?1")?
-                .execute([account])?;
-            Ok(())
-        })?;
-        Ok(Value::Null)
     }
 }
 

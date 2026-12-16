@@ -9,7 +9,6 @@ use crate::{
     relay::{Lease, Outbox, Port, Session, live},
     store::Store,
     valid_id,
-    web::Web,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -25,7 +24,6 @@ const LEASE_MS: i64 = 15_000;
 
 enum Kind {
     Device(String),
-    Web(String),
     Relay(u64),
 }
 
@@ -90,8 +88,6 @@ pub struct Endpoint {
     pub out: Outbox,
     device: String,
     services: Vec<String>,
-    web: bool,
-    expires: i64,
     relay: Option<Port>,
     subscriptions: HashMap<String, (String, String)>,
     watched: Vec<String>,
@@ -99,7 +95,14 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn serves(&self, device: &str, service: &str) -> bool {
-        self.device == device && self.services.iter().any(|s| s == service) && self.out.open()
+        // A Tet endpoint hosts both protocols. Each channel still needs
+        // its own distinct route, proof and encrypted service binding.
+        let endpoint = if service == "guidance" {
+            "tet"
+        } else {
+            service
+        };
+        self.device == device && self.services.iter().any(|s| s == endpoint) && self.out.open()
     }
 }
 
@@ -118,6 +121,7 @@ pub struct Channel {
     device: u64,
     nonce: String,
     lease: Lease,
+    expires: i64,
     accepted: bool,
     limited_until: i64,
 }
@@ -145,19 +149,8 @@ fn channel(v: &Value) -> Result<u32> {
 }
 
 impl State {
-    pub fn attach(
-        &mut self,
-        account: &str,
-        device: &str,
-        auth: Option<String>,
-        web: Option<String>,
-    ) -> Result<Reply> {
-        let kind = match (auth, web) {
-            (Some(hash), None) => Kind::Device(hash),
-            (None, Some(session)) => Kind::Web(session),
-            _ => return Err(Error(403)),
-        };
-        let ticket = self.tickets.issue(account, device, kind)?;
+    pub fn attach(&mut self, account: &str, device: &str, auth: String) -> Result<Reply> {
+        let ticket = self.tickets.issue(account, device, Kind::Device(auth))?;
         Ok(Reply::Json(
             json!({"wire":2,"ticket":ticket,"instance":self.instance,
             "relay":format!("{}/v2/relay",self.origin.replacen("http","ws",1))}),
@@ -167,36 +160,28 @@ impl State {
     pub fn authorize(&self, id: &str, token: &str, with_tet: Option<&str>) -> Result<Grant> {
         ensure(valid_id(id) && valid_id(token), 403)?;
         let hash = digest(token);
-        if let Some((route, identity)) = self.web.route(id) {
-            ensure(with_tet.is_none(), 403)?;
-            return Ok(Grant {
-                account: identity.account.clone(),
-                host: route.host.clone(),
-                device: route.device.clone(),
-                service: route.service.clone(),
-                side: route.side(&hash)?,
-                expires: identity.expires,
-            });
-        }
         let side = self
             .store
-            .authorize(id, Some(&hash), with_tet, None, self.portal)?
+            .authorize(id, Some(&hash), with_tet)?
             .ok_or(Error(403))?;
-        let (account, host, device, service) = self
+        let (account, host, device, service, expires) = self
             .store
             .db
             .prepare_cached(
-                "SELECT h.account,r.host,r.device,r.service
-             FROM routes r JOIN devices h ON h.id=r.host WHERE r.id=?",
+                "SELECT h.account,r.host,r.device,r.service,d.temporaryUntil
+             FROM routes r JOIN devices h ON h.id=r.host JOIN devices d ON d.id=r.device WHERE r.id=?",
             )?
-            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            .query_row([id], |r| {
+                let expires: Option<i64> = r.get(4)?;
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, expires))
+            })?;
         Ok(Grant {
             account,
             host,
             device,
             service,
+            expires: expires.unwrap_or(i64::MAX),
             side,
-            expires: i64::MAX,
         })
     }
 
@@ -217,7 +202,7 @@ impl State {
         } else {
             Vec::new()
         };
-        let (web, operator, expires) = match ticket.kind {
+        let operator = match ticket.kind {
             Kind::Device(auth) => {
                 let d = self.device(&auth)?;
                 ensure(
@@ -233,23 +218,12 @@ impl State {
                         403,
                     )?;
                 }
-                (false, d["operator"] == 1, i64::MAX)
-            }
-            Kind::Web(session) => {
-                let id = &self.web.tab(&device)?.identity;
-                ensure(
-                    id.session == session && id.account == account && services.is_empty(),
-                    403,
-                )?;
-                (true, false, id.expires)
+                d["operator"] == 1
             }
             Kind::Relay(owner) => {
                 let room = self.rooms.get_mut(&account).ok_or(Error(410))?;
                 let ep = room.clients.get_mut(&owner).ok_or(Error(410))?;
-                ensure(
-                    ep.device == device && ep.expires > now() && ep.out.open(),
-                    403,
-                )?;
+                ensure(ep.device == device && ep.out.open(), 403)?;
                 let port = Port::new(out, room.budget.clone());
                 if let Some(old) = ep.relay.replace(port.clone()) {
                     old.out.close(4000);
@@ -280,22 +254,15 @@ impl State {
         let mut visible = Vec::new();
         if hosting {
             for route in waiting {
-                let info = self
-                    .web
-                    .route(&route)
-                    .map(|(r, _)| (r.host.clone(), r.service.clone()));
-                let info = if info.is_some() {
-                    info
-                } else {
-                    self.store
-                        .db
-                        .query_row(
-                            "SELECT host, service FROM routes WHERE id=? AND pending=0",
-                            [&route],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .optional()?
-                };
+                let info: Option<(String, String)> = self
+                    .store
+                    .db
+                    .query_row(
+                        "SELECT host, service FROM routes WHERE id=? AND pending=0",
+                        [&route],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
                 if info.is_some_and(|(h, s)| h == device && services.contains(&s)) {
                     visible.push(route);
                 }
@@ -307,7 +274,6 @@ impl State {
             .iter()
             .filter(|(_, ep)| {
                 ep.device == device
-                    && ep.web == web
                     && ((services.is_empty() && ep.services.is_empty())
                         || ep.services.iter().any(|s| services.contains(s)))
             })
@@ -323,22 +289,16 @@ impl State {
             Endpoint {
                 out: out.clone(),
                 device,
-                web,
                 services,
-                expires,
                 relay: None,
                 subscriptions: HashMap::new(),
                 watched: Vec::new(),
             },
         );
         if hosting {
-            room.bump(true);
+            room.bump();
         }
-        let events = if web {
-            room.web_version.subscribe()
-        } else {
-            room.directory(operator).subscribe()
-        };
+        let events = room.directory(operator).subscribe();
         out.event(
             json!({"type":"ready","wire":2,"version":*events.borrow(),"legacy":visible,
             "leaseMs":LEASE_MS,"maxFrame":65536}),
@@ -364,7 +324,7 @@ impl State {
         }
         let room = self.rooms.get(account).ok_or(Error(410))?;
         let ep = room.clients.get(&id).ok_or(Error(410))?;
-        ensure(ep.expires > now() && ep.out.open(), 403)?;
+        ensure(ep.out.open(), 403)?;
         match kind {
             "ticket" => {
                 let token = self.tickets.issue(account, &ep.device, Kind::Relay(id))?;
@@ -376,23 +336,17 @@ impl State {
                 let mut subscriptions = HashMap::new();
                 for key in ids {
                     let route = key.as_str().filter(|s| valid_id(s)).ok_or(Error(400))?;
-                    let target = if ep.web {
-                        self.web
-                            .route(route)
-                            .filter(|(r, t)| r.device == ep.device && t.account == account)
-                            .map(|(r, _)| (r.host.clone(), r.service.clone()))
-                    } else {
-                        self.store
-                            .db
-                            .prepare_cached(
-                                "SELECT host,service FROM routes
+                    let target = self
+                        .store
+                        .db
+                        .prepare_cached(
+                            "SELECT host,service FROM routes
                             WHERE id=? AND device=? AND pending=0 AND service IN ('host','tet')",
-                            )?
-                            .query_row(params![route, ep.device], |row| {
-                                Ok((row.get(0)?, row.get(1)?))
-                            })
-                            .optional()?
-                    };
+                        )?
+                        .query_row(params![route, ep.device], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })
+                        .optional()?;
                     if let Some(target) = target {
                         subscriptions.insert(route.to_owned(), target);
                     }
@@ -476,9 +430,9 @@ impl State {
                         continue;
                     }
                     let peer = &room.clients[&c.device];
-                    if peer.out.open() && peer.expires > now() {
+                    if peer.out.open() {
                         c.lease
-                            .store((now() + LEASE_MS).min(peer.expires), Ordering::Release);
+                            .store((now() + LEASE_MS).min(c.expires), Ordering::Release);
                         granted.push(key);
                     }
                 }
@@ -552,12 +506,7 @@ impl Room {
 
     fn open(&mut self, id: u64, route: &str, nonce: &str, g: &Grant) -> Result<()> {
         let client = &self.clients[&id];
-        ensure(
-            g.side == "device"
-                && client.device == g.device
-                && client.web == (g.expires != i64::MAX),
-            403,
-        )?;
+        ensure(g.side == "device" && client.device == g.device, 403)?;
         let refuse = |reason: &str| {
             client
                 .out
@@ -603,6 +552,7 @@ impl Room {
                 device: id,
                 nonce: nonce.to_owned(),
                 lease: Arc::new(AtomicI64::new((now() + LEASE_MS).min(g.expires))),
+                expires: g.expires,
                 accepted: false,
                 limited_until: 0,
             },
@@ -636,7 +586,7 @@ impl Room {
         }
         c.accepted = true;
         c.lease
-            .store((now() + LEASE_MS).min(g.expires), Ordering::Release);
+            .store((now() + LEASE_MS).min(c.expires), Ordering::Release);
         for (target, peer) in [(id, c.nonce.as_str()), (c.device, nonce)] {
             self.clients[&target]
                 .out
@@ -761,7 +711,7 @@ impl Room {
                 self.end_channel(key, code);
             }
             if !ep.services.is_empty() {
-                self.bump(true);
+                self.bump();
             }
             if !ep.subscriptions.is_empty() {
                 self.update_watches();
@@ -769,16 +719,11 @@ impl Room {
         }
     }
 
-    pub fn disconnect_tab(&mut self, device: &str, code: u16) {
-        let ids = self
-            .clients
-            .iter()
-            .filter(|(_, ep)| ep.device == device && ep.web)
-            .map(|(&id, _)| id)
-            .collect::<Vec<_>>();
-        for id in ids {
-            self.disconnect(id, code);
-        }
+    pub fn online(&self, device: &str) -> bool {
+        self.clients
+            .values()
+            .any(|ep| ep.device == device && ep.out.open())
+            || self.legacy.values().any(|pair| pair.online(device))
     }
 
     pub fn expire_channels(&mut self) {
@@ -793,33 +738,14 @@ impl Room {
         }
     }
 
-    pub fn renew_tab(&mut self, device: &str, expires: i64, web: &Web) {
-        for ep in self
-            .clients
-            .values_mut()
-            .filter(|e| e.web && e.device == device)
-        {
-            ep.expires = expires;
-        }
-        for (id, pair) in &self.legacy {
-            if let Some((route, _)) = web.route(id)
-                && route.device == device
-            {
-                pair.renew(expires);
-            }
-        }
-    }
-
-    pub fn reconcile(&mut self, store: &Store, web: &Web) -> Result<()> {
+    pub fn reconcile(&mut self, store: &Store) -> Result<()> {
         let mut lost = Vec::new();
         for (&id, ep) in &self.clients {
-            if !ep.web
-                && !store.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND expires IS NULL)",
-                    [&ep.device],
-                    |r| r.get::<_, bool>(0),
-                )?
-            {
+            if !store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND expires IS NULL AND blocked=0)",
+                [&ep.device],
+                |r| r.get::<_, bool>(0),
+            )? {
                 lost.push(id);
             }
         }
@@ -833,15 +759,10 @@ impl Room {
             .chain(self.channels.values().map(|c| &c.route))
             .chain(self.clients.values().flat_map(|ep| ep.subscriptions.keys()))
         {
-            if web.route(route).is_some() {
-                continue;
-            }
-            if store.authorize(route, None, None, None, false)?.is_none() {
+            if store.authorize(route, None, None)?.is_none() {
                 retire.push((route.clone(), 4003));
             } else if let Some(tet) = self.legacy.get(route).and_then(Pair::with_tet)
-                && store
-                    .authorize(route, None, Some(tet), None, false)?
-                    .is_none()
+                && store.authorize(route, None, Some(tet))?.is_none()
             {
                 retire.push((route.clone(), 4000));
             }

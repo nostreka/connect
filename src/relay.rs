@@ -279,13 +279,6 @@ impl Session {
                 let id = out.id;
                 dir.call(move |state| state.control(&key, id, &value)).await
             }
-            (Self::Legacy { account, route, .. }, Message::Text(text)) if text.len() <= 50 => {
-                let key = account.clone();
-                let route = route.clone();
-                let id = out.id;
-                dir.call(move |state| state.bind_legacy(&key, &route, id, &text))
-                    .await
-            }
             (Self::Legacy { port, .. }, Message::Binary(b)) => {
                 timeout(STALL, port.forward(dir, shared, 0, b))
                     .await

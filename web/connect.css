@@ -20,34 +20,52 @@ body { margin: 0; min-height: 100svh; display: grid; place-items: center }
 main { width: min(25rem, calc(100vw - 40px)); padding: clamp(24px, 6vh, 68px) 0 }
 header, h1 { font-family: "Schibsted Grotesk", system-ui, sans-serif }
 header { display: flex; align-items: center; gap: 10px; font-size: 1.18rem; font-weight: 720; letter-spacing: -.04em }
-header span span { color: var(--muted); font-weight: 500 }
+header :is(span, a) span { color: var(--muted); font-weight: 500 }
 h1 { margin: 34px 0 11px; font-size: clamp(1.7rem, 6vw, 2rem); line-height: 1.12; font-weight: 670; letter-spacing: -.045em; text-wrap: balance }
 p { color: var(--muted); margin: 0; text-wrap: pretty; overflow-wrap: anywhere }
 strong { color: var(--ink); font-weight: 560 }
 button { cursor: pointer; font: inherit }
-#auth:not(:empty), #account, #hosts { margin-top: 26px }
+#auth:not(:empty), #account, #devices { margin-top: 26px }
+#app { margin-top: 16px }
+#app a { color: var(--ink) }
 #auth { max-width: 100%; margin-inline: auto }
 #account:not([hidden]) { padding: 8px 0; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--muted); font-size: .9rem; overflow-wrap: anywhere }
 #sign-out, #cancel { background: none; border: 0; padding: 11px 0; white-space: nowrap; color: var(--ink); text-underline-offset: 3px; font-size: .9rem; font-weight: 550 }
 #sign-out:hover { text-decoration: underline }
 #cancel:not([hidden]) { display: block; width: fit-content; margin: 8px auto 0 }
-#hosts { list-style: none; padding: 0; margin-bottom: 0 }
-#hosts li + li { margin-top: 10px }
-#hosts button { display: grid; width: 100%; text-align: left; background: none; grid-template-columns: 1fr auto; align-items: center; gap: 2px 14px; padding: 14px 18px; border: 1px solid var(--line); border-radius: 12px; color: var(--ink); overflow-wrap: anywhere }
-#hosts button:hover { border-color: var(--muted) }
-#hosts button::after { content: "→"; grid-column: 2; grid-row: 1 / 3; font-size: 1.25rem }
-#hosts span { font-size: .88rem; color: var(--muted); text-wrap: balance }
-#hosts button:focus-visible, #sign-out:focus-visible, #cancel:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px }
+#devices { list-style: none; padding: 0; margin-bottom: 0 }
+#devices li + li { margin-top: 10px }
+#devices button { display: grid; width: 100%; text-align: left; background: none; grid-template-columns: 1fr auto; align-items: center; gap: 2px 14px; padding: 14px 18px; border: 1px solid var(--line); border-radius: 12px; color: var(--ink); overflow-wrap: anywhere }
+#devices button:disabled::after { content: none }
+#devices button:disabled { cursor: default }
+#devices button:enabled:hover { border-color: var(--muted) }
+#devices button::after { content: "Block"; grid-column: 2; grid-row: 1 / 3; font-size: .9rem }
+#devices span { font-size: .88rem; color: var(--muted); text-wrap: balance }
+#devices button:focus-visible, #sign-out:focus-visible, #cancel:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px }
 @media (max-width: 390px) {
-  #hosts button { padding: 12px 14px }
-  #hosts button::after { grid-row: 1; line-height: 1 }
-  #hosts span { grid-column: 1 / -1; font-size: .84rem }
+  #devices button { padding: 12px 14px }
+  #devices button::after { grid-row: 1; line-height: 1 }
+  #devices span { grid-column: 1 / -1; font-size: .84rem }
 }
-#continue { width: 100%; padding: 12px; font-weight: 570; font-size: .96rem; border: 0; border-radius: 11px; background: var(--ink); color: var(--paper) }
-#continue:hover { opacity: .88 }
+#continue, #accept { width: 100%; padding: 12px; font-weight: 570; font-size: .96rem; border: 0; border-radius: 11px; background: var(--ink); color: var(--paper) }
+#continue:hover, #accept:hover { opacity: .88 }
 #continue:disabled { opacity: .6; cursor: wait }
-#continue:focus-visible { outline: 2px solid currentColor; outline-offset: -5px }
+#continue:focus-visible, #accept:focus-visible { outline: 2px solid currentColor; outline-offset: -5px }
 #footnote { margin: 20px auto 0; text-align: center; font-size: .85rem; max-width: 34ch }
+#welcome label { display: flex; align-items: center; gap: 10px; min-height: 44px; margin: 18px 0 12px; cursor: pointer }
+#adult { margin: 0; width: 18px; height: 18px; accent-color: var(--ink) }
+footer { display: flex; flex-wrap: wrap; column-gap: 16px; margin-top: 20px; font-size: .84rem; color: var(--muted) }
+footer a { line-height: 2.5 }
+footer a, .policy a { color: inherit; text-underline-offset: .18em }
+footer a:hover { color: var(--ink) }
+main.policy { width: min(42rem, calc(100vw - 40px)); line-height: 1.65; overflow-wrap: anywhere }
+.policy header a { text-decoration: none }
+.policy h2 { margin: 1.65em 0 .45em; font-size: 1.27rem; letter-spacing: -.025em }
+.policy h3 { margin: 1.35em 0 .35em; font-size: 1.05rem }
+.policy p, .policy li { margin-bottom: .85em; color: inherit }
+.policy h1 + p { color: var(--muted); font-size: .92rem }
+.policy ul { padding-inline-start: 1.25em }
+.policy footer { border-top: 1px solid var(--line); padding-top: 12px }
 @media (prefers-color-scheme: dark) {
   header img { outline: 1px solid var(--line); border-radius: 23% }
 }

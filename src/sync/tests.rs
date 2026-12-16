@@ -16,8 +16,8 @@ fn conversion_fences_legacy_clients_only_after_publication() -> Result<()> {
     let add = |reader: bool| -> Result<Value> {
         let auth = random();
         store.db.execute(
-            "INSERT INTO devices(id,auth,publicKey,name,account,manager,keyBox,keySender)
-            VALUES(?,?,?,'fixture',?,1,?,?)",
+            "INSERT INTO devices(id,auth,publicKey,account,manager,keyBox,keySender)
+            VALUES(?,?,?,?,1,?,?)",
             params![
                 random(),
                 auth,
@@ -58,7 +58,7 @@ fn conversion_fences_legacy_clients_only_after_publication() -> Result<()> {
     ));
     declare(&store.db, &manager, &json!({"sync":2}))?;
     handle(&mut store, &writer, "commit", &commit, None)?;
-    for action in ["read", "write", "recover", "recovery"] {
+    for action in ["read", "write"] {
         assert_eq!(
             guard(&store.db, &writer, action, &json!({})).unwrap_err().0,
             426
@@ -93,5 +93,107 @@ fn conversion_fences_legacy_clients_only_after_publication() -> Result<()> {
         .db
         .execute("UPDATE accounts SET box=zeroblob(23)", [])?;
     assert_eq!(used(&store.db)?, limit - 20);
+    Ok(())
+}
+
+// A proof from the old protocol cannot turn a pending device into a reader after migration.
+#[test]
+fn retired_recovery_preserves_only_authorized_sync() -> Result<()> {
+    let mut store = Store::open(":memory:".as_ref(), None)?;
+    let account = random();
+    let owner = random();
+    let pending = random();
+    let manifest = random();
+    let block = random();
+    init(&store.db)?;
+    store
+        .db
+        .execute_batch("ALTER TABLE sync_support ADD COLUMN recovering INTEGER")?;
+    store.db.execute(
+        "INSERT INTO accounts(id,revision,epoch,box) VALUES(?,7,3,?)",
+        [&account, &manifest],
+    )?;
+    for (id, manager) in [(&owner, true), (&pending, false)] {
+        store.db.execute(
+            "INSERT INTO devices(id,auth,publicKey,account,manager,keyBox,expires)
+             VALUES(?1,?1,?2,?3,?4,?5,?6)",
+            params![
+                id,
+                random(),
+                account,
+                manager,
+                manager.then(random),
+                (!manager).then(|| now() + 60000)
+            ],
+        )?;
+        store.db.execute(
+            "INSERT INTO sync_support VALUES(?,?)",
+            params![id, (!manager).then_some(7)],
+        )?;
+    }
+    store
+        .db
+        .execute("INSERT INTO sync_heads VALUES(?)", [&account])?;
+    store.db.execute(
+        "INSERT INTO sync_blocks(account,id,data) VALUES(?,?,zeroblob(48))",
+        [&account, &block],
+    )?;
+    init(&store.db)?;
+    assert_eq!(store.device(&pending).unwrap_err().0, 401);
+    supported(&store.db, &owner)?;
+
+    let writer = store.device(&owner)?;
+    let id = random();
+    store.db.execute(
+        "INSERT INTO devices(id,auth,publicKey,account,expires) VALUES(?1,?1,?2,?3,?4)",
+        params![id, random(), account, now() + 60000],
+    )?;
+    let device = store.device(&id)?;
+    declare(&store.db, &device, &json!({"sync":2}))?;
+    let upload = [random().as_bytes(), &[42; 48]].concat();
+    let mut commit = json!({"op":"recover", "revision":7,"epoch":3,"live":[block],"box":random(),
+                             "id":id, "key":"A".repeat(88)});
+    for (action, body, data) in [
+        ("head", json!({"proof":random()}), None),
+        ("block", json!({"id":block}), None),
+        ("stage", json!({}), Some(upload.as_slice())),
+        ("commit", commit.clone(), None),
+    ] {
+        assert!(matches!(
+            handle(&mut store, &device, action, &body, data),
+            Err(Error(403))
+        ));
+    }
+    for op in ["recover", "recovery"] {
+        commit["op"] = json!(op);
+        assert!(matches!(
+            handle(&mut store, &writer, "commit", &commit, None),
+            Err(Error(400))
+        ));
+    }
+    let Reply::Json(head) = handle(&mut store, &writer, "head", &json!({"revision":0}), None)?
+    else {
+        panic!()
+    };
+    assert_eq!(head["box"], manifest);
+    commit["op"] = json!("approve");
+    let mut obsolete = commit.clone();
+    obsolete["grant"] = json!({"id":random(), "box":random()});
+    assert!(matches!(
+        handle(&mut store, &writer, "commit", &obsolete, None),
+        Err(Error(403))
+    ));
+    handle(&mut store, &writer, "commit", &commit, None)?;
+    let reader = store.device(&id)?;
+    let Reply::Json(head) = handle(&mut store, &reader, "head", &json!({"revision":0}), None)?
+    else {
+        panic!()
+    };
+    assert_eq!(head["key"]["box"], commit["key"]);
+    assert_eq!(head["revision"], 8);
+    assert_eq!(head["epoch"], 3);
+    assert!(
+        matches!(handle(&mut store, &reader, "block", &json!({"id":block}), None)?, Reply::Binary(b) if b == [0; 48])
+    );
     Ok(())
 }

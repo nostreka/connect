@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Only the test target accepts a public JWKS fixture. All requests, including
 // browser requests, still pass through the normal signature and session checks.
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -16,26 +16,35 @@ const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url")
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const jwks = { keys: [{ ...publicKey.export({ format: "jwk" }), alg: "RS256", use: "sig", kid: "fixture" }] };
 const account = createHash("sha256").update(issuer + "\0member").digest("base64url");
-let executable;
+const publishableKey = "pk_test_" + Buffer.from("issuer.example.org$").toString("base64url");
+const binaries = new Map();
 
-function binary() {
-  if (!executable) {
-    const output = execFileSync("cargo", ["test", "--locked", "--bin", "nostreka-connect", "--no-run",
+function binary(mode) {
+  if (!binaries.has(mode)) {
+    const output = execFileSync("cargo", [mode, "--locked", "--bin", "nostreka-connect", ...(mode === "test" ? ["--no-run"] : []),
       "--message-format=json", "-j4"], { cwd: root, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
-    executable = output.trim().split("\n").map(line => JSON.parse(line)).find(x => x.executable)?.executable;
+    const executable = output.trim().split("\n").map(line => JSON.parse(line)).find(x => x.executable)?.executable;
     if (!executable) throw new Error("Missing test binary");
+    binaries.set(mode, executable);
   }
-  return executable;
+  return binaries.get(mode);
 }
 
-export async function start(t, { data, aiDir, allowedAccount, audience, limits = {}, port = 0 } = {}) {
+export function erase({ origin, data }, subject) {
+  return spawnSync(binary("build"), ["--delete-account"], {
+    env: { CONNECT_ORIGIN: origin, CONNECT_DATA_DIR: data, CLERK_PUBLISHABLE_KEY: publishableKey },
+    input: subject + "\n", encoding: "utf8", timeout: 10000,
+  });
+}
+
+export async function start(t, { data, aiDir, allowedAccount, audience, limits = {}, port = 0, removed = new Set() } = {}) {
   const temp = !data;
   data ??= mkdtempSync(join(tmpdir(), "connect-test-"));
-  const child = spawn(binary(), ["fixture", "--exact", "--nocapture"], {
+  const child = spawn(binary("test"), ["fixture", "--exact", "--nocapture"], {
     cwd: root,
     env: {
       CONNECT_TEST_JWKS: JSON.stringify(jwks),
-      CLERK_PUBLISHABLE_KEY: "pk_test_" + Buffer.from("issuer.example.org$").toString("base64url"),
+      CLERK_PUBLISHABLE_KEY: publishableKey,
       CONNECT_DATA_DIR: data, PORT: String(port), CONNECT_AI_DIR: aiDir,
       CONNECT_ALLOWED_ACCOUNT_ID: allowedAccount, CLERK_AUDIENCE: audience, ...limits,
     },
@@ -56,6 +65,7 @@ export async function start(t, { data, aiDir, allowedAccount, audience, limits =
     if (!line.startsWith("READY ")) continue;
     const origin = line.slice(6);
     function token(claims = {}) {
+      if (removed.has(claims.sub ?? "member")) throw new Error("User removed from fixture issuer");
       const now = Math.floor(Date.now() / 1000);
       // Clerk includes a numeric oiat header. String-only parsers rejected every session.
       const input = encode({ alg: "RS256", kid: "fixture", oiat: now }) + "." + encode({
