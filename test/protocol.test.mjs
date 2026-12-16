@@ -276,6 +276,14 @@ test("vault is account scoped, manager-created once and readable only after iden
   assert.equal((await post(srv, "start", outsider.token)).status, 204);
   assert.equal((await post(srv, "vault", outsider.token, { box: otherBox })).status, 204);
   assert.deepEqual((await post(srv, "vault", outsider.token)).json, { box: otherBox });
+  // Two unlocked profiles adding hosts must not overwrite each other's verified list.
+  const newer = opaque(256);
+  const replace = { box: newer, previous: digest(otherBox) };
+  assert.equal((await post(srv, "vault", pending.token, replace)).status, 403);
+  assert.equal((await post(srv, "vault", manager.token, replace)).status, 409);
+  assert.equal((await post(srv, "vault", outsider.token, replace)).status, 204);
+  assert.equal((await post(srv, "vault", outsider.token, { ...replace, box: opaque(128) })).status, 409);
+  assert.deepEqual((await post(srv, "vault", outsider.token)).json, { box: newer });
   assert.equal((await post(srv, "approve", outsider.token, { id: pending.id, manager: true })).status, 404);
   assert.equal((await post(srv, "block", jwt, { id: outsider.id })).status, 404);
   assert.equal((await post(srv, "block", jwt, { id: manager.id.slice(0, 12) })).status, 400);

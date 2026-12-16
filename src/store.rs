@@ -689,11 +689,32 @@ impl Store {
         }
         ensure(d["expires"].is_null() && d["manager"] == 1, 403)?;
         let sealed = body["box"].as_str().ok_or(Error(400))?;
-        ensure(fields.len() == 1 && encoded(sealed, 40, 64 * 1024), 400)?;
-        self.db.execute(
-            "INSERT INTO vaults(account,box) VALUES(?,?)",
-            [account, sealed],
-        )?;
+        ensure(encoded(sealed, 40, 64 * 1024), 400)?;
+        if let Some(previous) = fields.get("previous") {
+            let hash = previous.as_str().ok_or(Error(400))?;
+            ensure(fields.len() == 2 && valid_id(hash), 400)?;
+            // Compare the exact ciphertext read by the unlocking client.
+            // No host identity, passphrase or cleartext revision is needed.
+            let old: String = self
+                .db
+                .query_row("SELECT box FROM vaults WHERE account=?", [account], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .ok_or(Error(409))?;
+            ensure(digest(&old) == hash, 409)?;
+            let changed = self.db.execute(
+                "UPDATE vaults SET box=? WHERE account=? AND box=?",
+                params![sealed, account, old],
+            )?;
+            ensure(changed == 1, 409)?;
+        } else {
+            ensure(fields.len() == 1, 400)?;
+            self.db.execute(
+                "INSERT INTO vaults(account,box) VALUES(?,?)",
+                [account, sealed],
+            )?;
+        }
         Ok(Value::Null)
     }
 
