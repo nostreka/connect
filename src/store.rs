@@ -466,7 +466,7 @@ impl Store {
         }
     }
 
-    // A temporary recipient is eligible only for its initial set of routes.
+    // General grants and enrollment always exclude temporary recipients.
     fn find(&self, id: &str) -> Result<Option<DeviceRow>> {
         let mut stmt = self.db.prepare_cached(&format!(
             "SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1 AND blocked=0 AND temporaryUntil IS NULL"
@@ -932,9 +932,13 @@ impl Store {
                         this.db
                             .prepare_cached(
                                 "UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, \
-                                 hostBox=NULL, deviceBox=NULL WHERE id=?1",
+                                 hostBox=NULL, deviceBox=NULL WHERE id=?1 OR (
+                                   service='guidance' AND host=?2 AND device=?3 AND EXISTS (
+                                     SELECT 1 FROM routes t JOIN devices d ON d.id=t.device
+                                     WHERE t.id=?1 AND t.service='tet' AND d.temporaryUntil IS NOT NULL
+                                   ))",
                             )?
-                            .execute([&route.id])?;
+                            .execute(params![&route.id, &route.host, &route.device])?;
                     }
                     Ok(())
                 })?;
@@ -1179,7 +1183,27 @@ impl Store {
         )?;
 
         let host = self.find(host_id)?.ok_or(Error(403))?;
-        let client = self.find(device_id_str)?.ok_or(Error(403))?;
+        // A tab can add a Space only under its original, still live Tet route.
+        let client = if let Some(parent) = ro.get("tetRouteId") {
+            let parent = parent.as_str().ok_or(Error(400))?;
+            ensure(guidance && valid_id(parent), 400)?;
+            self.db
+                .prepare_cached(&format!(
+                    "SELECT {DEVICE_COLUMNS} FROM devices WHERE id=?1 AND blocked=0
+                     AND temporaryUntil>?2 AND approvedBy=?3 AND operator=0 AND EXISTS (
+                       SELECT 1 FROM routes WHERE id=?4 AND host=?5 AND device=?1
+                       AND issuer=?3 AND service='tet' AND pending=0
+                     )"
+                ))?
+                .query_row(
+                    params![device_id_str, now(), ctx.id, parent, host_id],
+                    DeviceRow::from_row,
+                )
+                .optional()?
+        } else {
+            self.find(device_id_str)?
+        }
+        .ok_or(Error(403))?;
         let host_services: Vec<String> = serde_json::from_str(&host.services)?;
         ensure(
             host.account.as_deref() == Some(account)
@@ -1288,7 +1312,13 @@ impl Store {
 
         if temporary {
             ensure(
-                !manager && !trust_operator && !has_key && !routes.is_empty(),
+                !manager
+                    && !trust_operator
+                    && !has_key
+                    && !routes.is_empty()
+                    && routes
+                        .iter()
+                        .all(|r| r["service"] == "tet" || r["service"] == "host"),
                 403,
             )?;
         }

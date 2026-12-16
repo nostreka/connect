@@ -736,6 +736,34 @@ test("startup scrubs private fields, retires old grants and preserves fresh ones
   assert.deepEqual(status.routes.filter(r => !r.pending).map(r => r.id), [fresh.id]);
 });
 
+// A tab's separate edit must never outlive its original contact or extend its deadline.
+test("temporary edits require a live Tet route and close with it", async t => {
+  const srv = await start(t);
+  const { owner, operator, tet } = await enrolled(srv);
+  const tab = await linkDevice(srv, srv.token());
+  const contact = makeGrant(operator.id, tab.id, "tet");
+  const edit = makeGrant(operator.id, tab.id, "guidance");
+  const approve = route => post(srv, "approve", owner.token, { id: tab.id, temporary: true, routes: [route.grant] });
+  assert.equal((await approve(edit)).status, 403);
+  assert.equal((await approve(contact)).status, 204);
+  const db = new DatabaseSync(join(srv.data, "connect.sqlite"), { readOnly: true });
+  t.after(() => db.close());
+  const deadline = () => db.prepare("SELECT temporaryUntil FROM devices WHERE id=?").get(tab.id).temporaryUntil;
+  const until = deadline();
+  const grant = (route, tetRouteId) => post(srv, "grant", owner.token, { ...route.grant, tetRouteId });
+  assert.equal((await grant(edit)).status, 403);
+  assert.equal((await grant(edit, tet.id)).status, 403);
+  assert.equal((await grant(makeGrant(operator.id, tab.id, "host"), contact.id)).status, 400);
+  assert.equal((await grant(edit, contact.id)).status, 204);
+  assert.equal(deadline(), until);
+  const device = await control(t, srv, tab);
+  const host = await control(t, srv, operator, ["tet"]);
+  const channel = await openChannel(device, host, edit);
+  assert.equal((await post(srv, "revoke", tab.token, { id: contact.id })).status, 204);
+  for (const ep of [device, host]) assert.equal((await ep.event("closed")).channel, channel);
+  assert.equal((await grant(makeGrant(operator.id, tab.id, "guidance"), contact.id)).status, 403);
+});
+
 // A killed tab must not occupy a device slot or keep forwarding after its 30-minute grant.
 test("temporary recipients accept routes only and disappear on lock or expiry", { timeout: 10000 }, async t => {
   const srv = await start(t);

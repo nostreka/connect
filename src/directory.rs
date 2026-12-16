@@ -493,7 +493,7 @@ impl State {
                 } else {
                     self.access(|s| {
                         s.store.block(account, target)?;
-                        s.invalidate(account, action, body)
+                        s.invalidate(account)
                     })?;
                 }
                 self.changed(account, action);
@@ -544,13 +544,10 @@ impl State {
         Ok(Reply::Json(result))
     }
 
-    fn invalidate(&mut self, account: &str, action: &str, body: &Value) -> Result<()> {
+    fn invalidate(&mut self, account: &str) -> Result<()> {
         if let Some(room) = self.rooms.get_mut(account) {
-            if action == "revoke" {
-                room.end_route(body["id"].as_str().ok_or(Error(400))?, 4003);
-            } else {
-                room.reconcile(&self.store)?;
-            }
+            // Revoking a contact can close several dependent channels.
+            room.reconcile(&self.store)?;
         }
         Ok(())
     }
@@ -606,7 +603,7 @@ impl State {
             let reply = if op == "commit" && body["op"] == "remove" {
                 self.access(|s| {
                     let reply = sync::handle(&mut s.store, &d, op, body, None)?;
-                    s.invalidate(account, "remove", body)?;
+                    s.invalidate(account)?;
                     Ok(reply)
                 })?
             } else {
@@ -655,7 +652,7 @@ impl State {
                         params![account],
                     )?;
                 } else {
-                    s.invalidate(account, action, body)?;
+                    s.invalidate(account)?;
                 }
                 Ok(result)
             })?
