@@ -10,7 +10,6 @@ mod quota;
 mod relay;
 mod store;
 mod sync;
-mod web;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
 use sha2::{Digest, Sha256};
@@ -144,25 +143,17 @@ async fn start(
         .map_err(|_| io::Error::other("The Connect database is already in use"))?;
     options.open(&path)?;
     let portal = option("CONNECT_AI_DIR").map(PathBuf::from);
-    let state = State::open(
-        &path,
-        origin.clone(),
-        portal.is_some(),
-        stun,
-        allowed.clone(),
-        limits,
-    )
-    .map_err(|e| {
+    let state = State::open(&path, origin.clone(), stun, allowed.clone(), limits).map_err(|e| {
         if e.0 == 409 {
             invalid("Check CONNECT_ORIGIN against the original trusted origin")
         } else {
             io::Error::other("Cannot open the Connect directory")
         }
     })?;
-    let mut config = json!({"issuer":issuer,"publishableKey":key,"wire":2,"instance":state.instance,
+    let mut config = json!({"issuer":issuer,"publishableKey":key,"wire":2,"fleet":1,"instance":state.instance,
         "salt":state.salt,"maxFrame":relay::MAX_FRAME,"features":["control","binary","sync2"]});
     if portal.is_some() {
-        config["portal"] = json!(true);
+        config["app"] = json!(true);
     }
     if allowed.is_some() {
         config["restricted"] = json!(true);

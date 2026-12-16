@@ -125,7 +125,7 @@ pub struct Assets {
     files: HashMap<String, Asset>,
     issuer: String,
     socket: String,
-    pub portal: bool,
+    origin: String,
 }
 
 impl Assets {
@@ -164,9 +164,15 @@ impl Assets {
         files.insert("/config".into(), Asset::new("config.json", config, false));
         files.insert("/sign-in".into(), Asset::new("index.html", login, false));
         if let Some(root) = dir {
+            let page = fs::read_to_string(root.join("web/page/index.html"))?;
+            if !page.contains(r#"<meta name="connect-api" content="3">"#) {
+                return Err(io::Error::other(
+                    "CONNECT_AI_DIR needs a Nostreka AI web package with Connect API 3",
+                ));
+            }
             let mut add = |folder: &str, file: &str| -> io::Result<()> {
                 let bytes = fs::read(root.join(folder).join(file))?;
-                files.insert(format!("/{file}"), Asset::new(file, bytes, true));
+                files.insert(format!("/app/{file}"), Asset::new(file, bytes, true));
                 Ok(())
             };
             for file in [
@@ -184,50 +190,42 @@ impl Assets {
                     add("client/view", file)?;
                 }
             }
-            for file in ["web.js", "web.css", "bridge.js", "portal.js"] {
+            for file in [
+                "web.js",
+                "web.css",
+                "bridge.js",
+                "portal.js",
+                "exchange.js",
+                "device.js",
+                "nostreka.svg",
+            ] {
                 add("web/page", file)?;
             }
-            add("shared", "transport.mjs")?;
-            add("overlay/src/zen/urlbar", "NostrekaConnect.sys.mjs")?;
-            // Older API 2 bundles only use the original transport.
-            for (folder, file) in [
-                ("web/page", "exchange.js"),
-                ("shared", "control.mjs"),
-                ("shared", "channel.mjs"),
-            ] {
-                if root.join(folder).join(file).try_exists()? {
-                    add(folder, file)?;
-                }
+            for file in ["transport.mjs", "control.mjs", "channel.mjs"] {
+                add("shared", file)?;
             }
-            embed!("device.js", true);
-            let page = fs::read_to_string(root.join("web/page/index.html"))?;
-            if !page.contains(r#"<meta name="connect-api" content="2">"#) {
-                return Err(io::Error::other(
-                    "CONNECT_AI_DIR needs a Nostreka AI web package with Connect API 2",
-                ));
-            }
-            let page = page
-                .replace(
-                    "</head>",
-                    r#"<meta name="portal" content="connect"></head>"#,
-                )
-                .replace("Opening the host…", "Opening Nostreka AI…");
-            files.insert("/".to_owned(), Asset::new("index.html", page, true));
-            files.insert("/session".to_owned(),Asset::new("index.html",
-                format!(r#"<!doctype html><meta charset="utf-8">{meta}<script defer src="/login.js"></script>"#),false));
+            let module = fs::read(root.join("overlay/src/zen/urlbar/NostrekaConnect.sys.mjs"))?;
+            files.insert(
+                "/app/connect.mjs".into(),
+                Asset::new("connect.mjs", module, true),
+            );
+            let page = page.replace(
+                "</head>",
+                r#"<meta name="portal" content="connect"></head>"#,
+            );
+            files.insert("/app/".into(), Asset::new("index.html", page, true));
         }
         Ok(Self {
             files,
             issuer: issuer.to_owned(),
             socket: origin.replacen("http", "ws", 1),
-            portal: dir.is_some(),
+            origin: origin.to_owned(),
         })
     }
 
     pub fn get(&self, path: &str, headers: &HeaderMap) -> Result<Response> {
         let key = match path {
-            "/" if !self.portal => "/sign-in",
-            "/login" | "/web-access" if self.portal => "/sign-in",
+            "/" | "/login" => "/sign-in",
             _ => path,
         };
         let asset = self.files.get(key).ok_or(Error(404))?;
@@ -239,32 +237,27 @@ impl Assets {
                 "cross-origin-resource-policy",
                 "same-origin".parse().unwrap(),
             );
-            if path == "/preview.html" {
+            let origin = &self.origin;
+            if path == "/app/preview.html" {
+                // Only the opaque preview sandbox can execute inline scripts.
                 "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; worker-src blob:; frame-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'".to_string()
             } else {
                 let ws = &self.socket;
                 format!(
-                    "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self' {ws}/v1/relay {ws}/v2/control {ws}/v2/relay; img-src 'self' blob: data:; frame-src blob: 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+                    "default-src 'none'; script-src {origin}/app/; style-src 'self'; font-src 'self'; connect-src 'self' {ws}/v2/control {ws}/v2/relay; img-src 'self' blob: data:; frame-src blob: {origin}/app/preview.html; worker-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
                 )
             }
         } else {
             if asset.mime.starts_with("text/html") {
                 h.insert("referrer-policy", "strict-origin".parse().unwrap());
+                h.insert(
+                    "cross-origin-opener-policy",
+                    "same-origin-allow-popups".parse().unwrap(),
+                );
             }
-            let ancestor = if path == "/session" {
-                h.insert("x-frame-options", "SAMEORIGIN".parse().unwrap());
-                "'self'"
-            } else {
-                "'none'"
-            };
             let issuer = &self.issuer;
-            let forms = if path == "/" {
-                " https://*:*/connect http://localhost:*/connect http://127.0.0.1:*/connect"
-            } else {
-                ""
-            };
             format!(
-                "default-src 'none'; base-uri 'none'; frame-ancestors {ancestor}; script-src 'self' {issuer} https://challenges.cloudflare.com https://cdn.protect.clerk.com; connect-src 'self' {issuer} https://*.protect.clerk.com:*; font-src 'self' data:; img-src 'self' data: https://img.clerk.com {issuer}; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; form-action 'self' {issuer}{forms}; frame-src 'self' {issuer} https://challenges.cloudflare.com"
+                "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'self' {issuer} https://challenges.cloudflare.com https://cdn.protect.clerk.com; connect-src 'self' {issuer} https://*.protect.clerk.com:*; font-src 'self' data:; img-src 'self' data: https://img.clerk.com {issuer}; style-src 'self' 'unsafe-inline'; worker-src 'none'; form-action 'self' {issuer}; frame-src 'self' {issuer} https://challenges.cloudflare.com"
             )
         };
         h.insert(

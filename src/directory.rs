@@ -9,9 +9,8 @@ use crate::{
     now,
     quota::{self, Budget, Limits, Rate},
     random,
-    store::{self, Store},
+    store::Store,
     sync,
-    web::{Removal, Web},
 };
 use bytes::Bytes;
 use rusqlite::{OptionalExtension, params};
@@ -106,9 +105,8 @@ impl Directory {
     pub async fn request(&self, req: Arc<Request>, wait: bool) -> Result<Reply> {
         let access = matches!(
             req.action.as_str(),
-            "remove" | "revoke" | "logout" | "leave"
-        ) || req.action == "sync/commit"
-            && matches!(req.body["op"].as_str(), Some("remove" | "recover"));
+            "remove" | "revoke" | "logout" | "block"
+        ) || req.action == "sync/commit" && req.body["op"] == "remove";
         if !matches!(req.action.as_str(), "read" | "sync/block") {
             return self.enqueue(access, move |s| s.request(&req, wait)).await;
         }
@@ -137,12 +135,7 @@ impl Directory {
             let account = d["account"].as_str().ok_or(Error(403))?;
             ensure(s.room(account).requests.take(1, 128, 256), 429)?;
             let n = match &reply {
-                Reply::Binary(b) => {
-                    if !d["expires"].is_null() {
-                        sync::authorize(&s.store.db, &d)?;
-                    }
-                    b.len()
-                }
+                Reply::Binary(b) => b.len(),
                 Reply::Snapshot(b, _, _, _, _) => {
                     sync::guard(&s.store.db, &d, "read", &req.body)?;
                     if req.binary {
@@ -206,7 +199,6 @@ fn download(store: &mut Store, req: &Request) -> Result<(Value, Reply)> {
 pub struct Room {
     status: watch::Sender<String>,
     operators: watch::Sender<String>,
-    pub web_version: watch::Sender<String>,
     pub changes: watch::Sender<String>,
     pub clients: HashMap<u64, Endpoint>,
     pub channels: HashMap<u32, Channel>,
@@ -228,7 +220,6 @@ impl Room {
         Self {
             status: watch::channel(version()).0,
             operators: watch::channel(version()).0,
-            web_version: watch::channel(version()).0,
             changes: watch::channel(version()).0,
             clients: HashMap::new(),
             channels: HashMap::new(),
@@ -251,12 +242,9 @@ impl Room {
         }
     }
 
-    pub fn bump(&mut self, web: bool) {
+    pub fn bump(&mut self) {
         self.status.send_replace(version());
         self.operators.send_replace(version());
-        if web {
-            self.web_version.send_replace(version());
-        }
     }
 
     pub fn routes(&self, rows: &mut Value) {
@@ -280,7 +268,6 @@ impl Room {
     fn subscribers(&self) -> usize {
         self.status.receiver_count()
             + self.operators.receiver_count()
-            + self.web_version.receiver_count()
             + self.changes.receiver_count()
     }
 
@@ -302,12 +289,10 @@ impl Room {
 
 pub struct State {
     pub store: Store,
-    pub web: Web,
     pub rooms: HashMap<String, Room>,
     pub tickets: Tickets,
     pub busy: HashSet<String>,
     pub limits: Limits,
-    pub portal: bool,
     pub instance: String,
     pub salt: String,
     pub origin: String,
@@ -338,7 +323,6 @@ impl State {
     pub fn open(
         path: &Path,
         origin: String,
-        portal: bool,
         stun: Option<String>,
         allowed: Option<String>,
         limits: Limits,
@@ -368,7 +352,6 @@ impl State {
         )?;
         Ok(Self {
             store,
-            portal,
             origin,
             instance,
             salt,
@@ -376,7 +359,6 @@ impl State {
             allowed,
             stun,
             limits,
-            web: Web::default(),
             tickets: Tickets::default(),
             rooms: HashMap::new(),
             busy: HashSet::new(),
@@ -393,23 +375,20 @@ impl State {
         r
     }
 
-    fn drop_tab(&mut self, removal: Removal, code: u16) {
-        if let Some(room) = self.rooms.get_mut(&removal.account) {
-            for id in removal.routes {
-                room.end_route(&id, code);
-            }
-            room.disconnect_tab(&removal.device, code);
-            room.bump(false);
-        }
-    }
-
     fn expire(&mut self) {
         let time = now();
         self.tickets.expire(time);
-        for item in self.web.expired(time) {
-            // Expiring a tab does not revoke the underlying web grant.
-            self.drop_tab(item, 4000);
-        }
+        // A tab may disappear without sending its final remove request.
+        // Retry on the next tick if the transaction or reconciliation fails.
+        let _ = self.access(|s| {
+            for account in s.store.expire_temporary(time)? {
+                if let Some(room) = s.rooms.get_mut(&account) {
+                    room.reconcile(&s.store)?;
+                    room.bump();
+                }
+            }
+            Ok(())
+        });
         self.busy.retain(|account| {
             let Some(room) = self.rooms.get_mut(account) else {
                 return false;
@@ -436,7 +415,7 @@ impl State {
         }
     }
 
-    // The writer is the sole authority for opens, renewals and access changes.
+    // The writer is the sole authority for opens, leases and access changes.
     // Cancel forwarding before COMMIT. A failed COMMIT never revives a binding.
     fn access<T>(&mut self, apply: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
         self.store.db.execute_batch("BEGIN IMMEDIATE")?;
@@ -457,12 +436,7 @@ impl State {
     }
 
     pub fn device(&self, auth: &str) -> Result<Value> {
-        let d = self.store.device(auth)?;
-        ensure(
-            !self.portal || d["web"] != 1 || !d["expires"].is_null(),
-            401,
-        )?;
-        Ok(d)
+        self.store.device(auth)
     }
 
     fn identity(&self, identity: &Identity) -> Result<Identity> {
@@ -489,112 +463,44 @@ impl State {
         })
     }
 
-    fn session(&mut self, request: &Request, id: &Identity, wait: bool) -> Result<Reply> {
+    fn session(&mut self, request: &Request, id: &Identity) -> Result<Reply> {
         let id = self.identity(id)?;
         let account = id.account.as_str();
         let body = &request.body;
         let fields = body.as_object().ok_or(Error(400))?;
         let action = request.action.as_str();
-        if !matches!(action, "leave" | "logout") {
+        if !matches!(action, "block" | "logout") {
             ensure(self.room(account).requests.take(1, 128, 256), 429)?;
         }
-        if matches!(action, "hosts" | "open" | "identify" | "check") {
-            if action == "hosts" {
+        match action {
+            "fleet" => {
                 ensure(fields.is_empty(), 400)?;
-                return Ok(Reply::Json(json!({"hosts":self.store.hosts(account)?})));
+                let room = self.rooms.get(account);
+                let devices = self
+                    .store
+                    .fleet(account, |device| room.is_some_and(|r| r.online(device)))?;
+                return Ok(Reply::Json(devices));
             }
-            let target = body["id"].as_str().ok_or(Error(400))?;
-            ensure(crate::valid_id(target), 400)?;
-            match action {
-                "open" => {
-                    ensure(fields.len() == 1, 400)?;
-                    return Ok(Reply::Json(self.store.open_host(account, target)?));
-                }
-                "check" => {
-                    ensure(!self.portal, 410)?;
-                    self.store.check_web(target, account)?;
-                }
-                _ => {
+            "logout" => {
+                ensure(fields.is_empty(), 400)?;
+                self.store.end_session(&id.session, now() + 305_000)?;
+            }
+            "identify" | "block" => {
+                let target = body["id"].as_str().ok_or(Error(400))?;
+                ensure(fields.len() == 1 && crate::valid_id(target), 400)?;
+                if action == "identify" {
                     self.store.identify(target, account)?;
-                    self.room(account).bump(false);
+                } else {
+                    self.access(|s| {
+                        s.store.block(account, target)?;
+                        s.invalidate(account, action, body)
+                    })?;
                 }
+                self.changed(account, action);
             }
-            return Ok(Reply::Json(Value::Null));
+            _ => return Err(Error(404)),
         }
-        ensure(self.portal, 404)?;
-        if action == "logout" {
-            ensure(fields.is_empty(), 400)?;
-            self.access(|s| {
-                s.store.end_session(&id.session, now() + 305_000)?;
-                for item in s.web.release(&id, None)? {
-                    s.drop_tab(item, 4003);
-                }
-                Ok(())
-            })?;
-            self.room(account).bump(true);
-            return Ok(Reply::Json(Value::Null));
-        }
-        let key = body["publicKey"].as_str().ok_or(Error(400))?;
-        if action == "leave" {
-            ensure(fields.len() == 1, 400)?;
-            for item in self.web.release(&id, Some(key))? {
-                self.drop_tab(item, 4003);
-            }
-            return Ok(Reply::Json(Value::Null));
-        }
-        if action == "attach" {
-            ensure(fields.len() == 1, 400)?;
-            let device = store::device_id(key)?;
-            let tab = self.web.tab(&device)?;
-            ensure(
-                tab.identity.session == id.session && tab.identity.account == id.account,
-                403,
-            )?;
-            return self.attach(account, &device, None, Some(id.session));
-        }
-        ensure(matches!(action, "web" | "renew"), 404)?;
-        if action == "web" {
-            ensure(
-                fields.len() == 1 || fields.len() == 2 && body["session"] == id.session,
-                403,
-            )?;
-        } else {
-            ensure(
-                fields
-                    .keys()
-                    .all(|k| matches!(k.as_str(), "publicKey" | "wait" | "version")),
-                400,
-            )?;
-            validate_wait(body)?;
-        }
-        let (mut value, changed) =
-            self.web
-                .open(&id, key, action == "renew", self.store.web_grants(account)?)?;
-        let stun = self.stun.clone();
-        self.room(account);
-        let room = self.rooms.get_mut(account).unwrap();
-        if changed {
-            room.bump(false);
-            room.renew_tab(
-                &crate::digest(key),
-                value["expires"].as_i64().ok_or(Error(500))?,
-                &self.web,
-            );
-        }
-        let current = room.web_version.borrow().clone();
-        if wait && action == "renew" && body["wait"] == true && body["version"] == current {
-            let duration = (id.expires - now() - 25_000).min(20_000);
-            if duration >= 500 {
-                return room.wait(&room.web_version, duration);
-            }
-        }
-        room.routes(&mut value["routes"]);
-        value["version"] = json!(current);
-        value["wire"] = json!(2);
-        if let Some(stun) = stun {
-            value["stun"] = json!(stun);
-        }
-        Ok(Reply::Json(value))
+        Ok(Reply::Json(Value::Null))
     }
 
     fn status(&mut self, d: &Value, body: &Value, wait: bool) -> Result<Reply> {
@@ -608,6 +514,7 @@ impl State {
             }
         }
         let mut result = self.store.dispatch(d, "status", body)?;
+        result["fleet"] = json!(1);
         result["wire"] = json!(2);
         result["instance"] = json!(self.instance);
         result["salt"] = json!(self.salt);
@@ -615,13 +522,6 @@ impl State {
         if result["routes"].is_array() {
             if let Some(s) = &self.stun {
                 result["stun"] = json!(s);
-            }
-            if self.portal && d["operator"] == 1 {
-                result["webSessions"] = json!(self.web.for_operator(
-                    account,
-                    d["id"].as_str().ok_or(Error(500))?,
-                    result["routes"].as_array().unwrap()
-                ));
             }
             let room = self.room(account);
             room.routes(&mut result["routes"]);
@@ -645,20 +545,11 @@ impl State {
     }
 
     fn invalidate(&mut self, account: &str, action: &str, body: &Value) -> Result<()> {
-        let valid = self.store.web_grants(account)?;
-        let sources = valid
-            .iter()
-            .filter_map(|row| row["source"].as_str())
-            .collect::<HashSet<_>>();
-        let dropped = self.web.retain(account, &sources);
         if let Some(room) = self.rooms.get_mut(account) {
-            for id in dropped {
-                room.end_route(&id, 4003);
-            }
             if action == "revoke" {
                 room.end_route(body["id"].as_str().ok_or(Error(400))?, 4003);
             } else {
-                room.reconcile(&self.store, &self.web)?;
+                room.reconcile(&self.store)?;
             }
         }
         Ok(())
@@ -668,27 +559,20 @@ impl State {
         if account.is_empty() {
             return;
         }
-        let grants = matches!(
-            action,
-            "approve" | "remove" | "grant" | "revoke" | "recover"
-        );
         let room = self.room(account);
-        if matches!(action, "write" | "convert" | "recovery") {
+        if matches!(action, "write" | "convert") {
             room.status.send_replace(version());
         } else {
-            room.bump(grants);
+            room.bump();
         }
-        if matches!(
-            action,
-            "write" | "convert" | "approve" | "remove" | "recovery" | "recover"
-        ) {
+        if matches!(action, "write" | "convert" | "approve" | "block" | "remove") {
             room.changes.send_replace(version());
         }
     }
 
     pub fn request(&mut self, req: &Request, wait: bool) -> Result<Reply> {
         if let Some(id) = &req.identity {
-            return self.session(req, id, wait);
+            return self.session(req, id);
         }
         let action = req.action.as_str();
         let body = &req.body;
@@ -703,29 +587,31 @@ impl State {
         {
             ensure(self.room(account).requests.take(1, 128, 256), 429)?;
         }
+        if action == "vault" {
+            let value = self.store.vault(&d, body)?;
+            if let Some(sealed) = value["box"].as_str() {
+                quota::sync(&self.store.db, self.limits, account, sealed.len())?;
+            }
+            return Ok(Reply::Json(value));
+        }
         if action == "attach" {
-            ensure(
-                d["expires"].is_null() && !account.is_empty() && d["web"] == 0,
-                403,
-            )?;
+            ensure(d["expires"].is_null() && !account.is_empty(), 403)?;
             return self.attach(
                 account,
                 d["id"].as_str().ok_or(Error(403))?,
-                Some(req.auth.clone()),
-                None,
+                req.auth.clone(),
             );
         }
         if let Some(op) = action.strip_prefix("sync/") {
-            let reply =
-                if op == "commit" && matches!(body["op"].as_str(), Some("remove" | "recover")) {
-                    self.access(|s| {
-                        let reply = sync::handle(&mut s.store, &d, op, body, None)?;
-                        s.invalidate(account, body["op"].as_str().ok_or(Error(400))?, body)?;
-                        Ok(reply)
-                    })?
-                } else {
-                    sync::handle(&mut self.store, &d, op, body, req.bytes.as_deref())?
-                };
+            let reply = if op == "commit" && body["op"] == "remove" {
+                self.access(|s| {
+                    let reply = sync::handle(&mut s.store, &d, op, body, None)?;
+                    s.invalidate(account, "remove", body)?;
+                    Ok(reply)
+                })?
+            } else {
+                sync::handle(&mut self.store, &d, op, body, req.bytes.as_deref())?
+            };
             if op == "commit" {
                 self.changed(account, body["op"].as_str().ok_or(Error(400))?);
             }
@@ -776,9 +662,7 @@ impl State {
         } else {
             self.store.dispatch(&d, action, body)?
         };
-        if action != "redeem" && !(action == "recover" && body.get("key").is_none()) {
-            self.changed(account, action);
-        }
+        self.changed(account, action);
         if let Some(b) = value["box"].as_str() {
             quota::sync(&self.store.db, self.limits, account, b.len())?;
         }

@@ -147,7 +147,9 @@ impl App {
         }
         ensure(header(&parts.headers, "host") == self.host, 421)?;
         self.sources.lock().unwrap().admit(peer, &parts)?;
+        ensure(parts.headers.get_all("origin").iter().count() <= 1, 403)?;
         if parts.method == Method::GET {
+            ensure(!parts.headers.contains_key("service-worker"), 403)?;
             let kind = match path {
                 "/v1/relay" => "legacy",
                 "/v2/control" => "control",
@@ -204,6 +206,10 @@ impl App {
             404,
         )?;
         let action = match path {
+            "/v1/web" | "/v1/renew" | "/v1/leave" | "/v1/check" | "/v1/hosts" | "/v1/open"
+            | "/v1/redeem" | "/v1/recover" | "/v1/recovery" | "/v1/accept" => {
+                return Err(Error(410));
+            }
             "/v2/attach" => "attach",
             "/v2/sync/stage" | "/v2/sync/commit" | "/v2/sync/head" | "/v2/sync/block" => &path[4..],
             _ => path
@@ -213,7 +219,7 @@ impl App {
                 })
                 .ok_or(Error(404))?,
         };
-        let access = matches!(action, "revoke" | "remove" | "leave" | "logout");
+        let access = matches!(action, "revoke" | "remove" | "block" | "logout");
         let request = acquire(if access { &self.access } else { &self.requests })?;
         let (req, mut space) = self.parse(action, &parts.headers, Body::new(body)).await?;
         drop(parts);
@@ -248,10 +254,7 @@ impl App {
             .strip_prefix("Bearer ")
             .filter(|s| !s.is_empty() && s.len() <= 16 * 1024)
             .ok_or(Error(401))?;
-        let session = matches!(
-            action,
-            "hosts" | "open" | "identify" | "check" | "web" | "renew" | "logout" | "leave"
-        ) || (action == "attach" && !valid_id(token));
+        let session = matches!(action, "fleet" | "block" | "identify" | "logout");
         let identity = if session {
             ensure(header(h, "origin") == self.origin, 403)?;
             Some(self.clerk.verify(token).await?)
@@ -270,11 +273,9 @@ impl App {
             "sync/stage" => 512 * 1024 + 43,
             "sync/commit" => 2 * MIB,
             // A sleeping long poll retains its parsed request for up to 20s.
-            "read" | "status" | "renew" | "sync/head" | "sync/block" => 1024,
+            "read" | "status" | "fleet" | "block" | "sync/head" | "sync/block" => 1024,
             "write" if raw => 12 * MIB,
-            "start" | "write" | "remove" | "approve" | "recovery" | "recover" => {
-                16 * MIB + 512 * 1024
-            }
+            "start" | "write" | "remove" | "approve" => 16 * MIB + 512 * 1024,
             _ => SMALL,
         };
         if !session && limit > SMALL {
@@ -459,7 +460,7 @@ pub async fn serve(listener: TcpListener, app: App) -> io::Result<()> {
             let handler = service_fn(move |req: hyper::Request<Incoming>| {
                 let app = app.clone();
                 async move {
-                    let preview = req.uri().path() == "/preview.html";
+                    let preview = req.uri().path() == "/app/preview.html";
                     let mut res = app
                         .handle(peer.ip(), req)
                         .await

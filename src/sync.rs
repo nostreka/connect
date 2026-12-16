@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 // A migrated accounts.box contains the sealed manifest. The same store mutations
-// can then rotate keys, spend recovery and change the roster and head atomically.
+// can then rotate keys and change the roster and head atomically.
 use crate::{
     digest,
     error::{Error, Result, ensure},
@@ -26,7 +26,7 @@ pub enum Reply {
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch("
         CREATE TABLE IF NOT EXISTS sync_support(
-            device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE, recovering INTEGER
+            device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS sync_heads(
             account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE
@@ -64,6 +64,20 @@ pub fn init(db: &Connection) -> Result<()> {
             UPDATE sync_usage SET bytes=bytes-length(OLD.data), blocks=blocks-1 WHERE id=1;
         END;
     ")?;
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sync_support') WHERE name='recovering')",
+        [],
+        |row| row.get(0),
+    )? {
+        db.execute_batch(
+            "
+            DELETE FROM devices WHERE expires IS NOT NULL AND id IN (
+                SELECT device FROM sync_support WHERE recovering IS NOT NULL
+            );
+            ALTER TABLE sync_support DROP COLUMN recovering;
+        ",
+        )?;
+    }
     collect(db)
 }
 
@@ -118,10 +132,8 @@ pub fn guard(db: &Connection, d: &Value, action: &str, body: &Value) -> Result<(
     let Some(account) = d["account"].as_str() else {
         return Ok(());
     };
-    if !matches!(
-        action,
-        "start" | "read" | "write" | "recovery" | "recover" | "approve" | "remove"
-    ) || !migrated(db, account)?
+    if !matches!(action, "start" | "read" | "write" | "approve" | "remove")
+        || !migrated(db, account)?
     {
         return Ok(());
     }
@@ -151,7 +163,7 @@ fn conversion(db: &Connection, account: &str) -> Result<Option<String>> {
     let mut stmt = db.prepare(
         "SELECT d.id,d.manager,d.keyBox IS NOT NULL,s.device IS NOT NULL
         FROM devices d LEFT JOIN sync_support s ON s.device=d.id
-        WHERE d.account=? AND d.expires IS NULL ORDER BY d.id",
+        WHERE d.account=? AND d.expires IS NULL AND d.blocked=0 ORDER BY d.id",
     )?;
     let mut rows = stmt.query([account])?;
     let mut roster = String::new();
@@ -172,13 +184,6 @@ pub fn decorate(db: &Connection, d: &Value, result: &mut Value) -> Result<()> {
     let account = d["account"].as_str().unwrap_or_default();
     let current = migrated(db, account)?;
     result["sync"] = json!({ "format": if current {2} else {1} });
-    if result["recoveryKey"].is_string() {
-        result["sync"]["creator"] = json!(db.query_row(
-            "SELECT device FROM recoveries WHERE account=?",
-            [account],
-            |r| r.get::<_, String>(0)
-        )?);
-    }
     if !current
         && d["manager"] == 1
         && d["keyBox"].is_string()
@@ -237,8 +242,7 @@ fn publish(store: &mut Store, d: &Value, account: &str, device: &str, body: &Val
             ensure(body["key"].is_string(), 400)?;
             supported(&store.db, body["id"].as_str().ok_or(Error(400))?)?;
         }
-        "recover" => ensure(body["key"].is_string(), 400)?,
-        "write" | "recovery" | "remove" => (),
+        "write" | "remove" => (),
         _ => return Err(Error(400)),
     }
     let live = body["live"].as_array().ok_or(Error(400))?;
@@ -288,31 +292,6 @@ fn publish(store: &mut Store, d: &Value, account: &str, device: &str, body: &Val
     Ok(())
 }
 
-// A pending recovery authorizes reads only at the exact proof-bound revision.
-pub fn authorize(db: &Connection, d: &Value) -> Result<()> {
-    let account = d["account"].as_str().ok_or(Error(403))?;
-    let device = d["id"].as_str().ok_or(Error(403))?;
-    ensure(
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM devices d
-            JOIN accounts a ON a.id=d.account LEFT JOIN sync_support s ON s.device=d.id
-            WHERE d.id=? AND d.account=? AND d.auth=? AND d.manager=? AND d.keyBox IS ? AND
-                ((d.expires IS NULL AND d.keyBox IS NOT NULL) OR
-                 (d.expires>? AND s.recovering=a.revision)))",
-            params![
-                device,
-                account,
-                d["auth"].as_str(),
-                d["manager"].as_i64(),
-                d["keyBox"].as_str(),
-                now()
-            ],
-            |r| r.get(0),
-        )?,
-        403,
-    )
-}
-
 pub fn handle(
     store: &mut Store,
     d: &Value,
@@ -322,56 +301,41 @@ pub fn handle(
 ) -> Result<Reply> {
     let account = d["account"].as_str().ok_or(Error(403))?;
     let device = d["id"].as_str().ok_or(Error(403))?;
-    let pending = !d["expires"].is_null();
+    ensure(d["expires"].is_null() && d["keyBox"].is_string(), 403)?;
     ensure(bytes.is_some() == (action == "stage"), 415)?;
     if action == "head" {
         ensure(migrated(&store.db, account)?, 409)?;
-        if !pending {
-            return Ok(Reply::Json(store.dispatch(d, "read", body)?));
-        }
-        // Use the ordinary proof check outside the publish transaction so a
-        // wrong proof increments the durable throttle even on failure.
-        let found = store.dispatch(d, "recover", &json!({"proof":body["proof"]}))?;
-        store.db.execute(
-            "INSERT INTO sync_support(device,recovering) VALUES(?,?)
-            ON CONFLICT(device) DO UPDATE SET recovering=excluded.recovering",
-            params![device, found["revision"].as_i64().ok_or(Error(500))?],
-        )?;
-        return Ok(Reply::Json(found));
+        return Ok(Reply::Json(store.dispatch(d, "read", body)?));
     }
     let commit = action == "commit" && store.db.is_autocommit();
     if commit {
         store.db.execute_batch("BEGIN IMMEDIATE")?;
     }
-    let result = (|| {
-        authorize(&store.db, d)?;
-        match action {
-            "stage" => stage(&store.db, account, device, bytes.ok_or(Error(400))?),
-            "block" => {
-                let id = body["id"].as_str().ok_or(Error(400))?;
-                ensure(valid_id(id), 400)?;
-                let block = store
-                    .db
-                    .query_row(
-                        "SELECT data FROM sync_blocks
+    let result = (|| match action {
+        "stage" => stage(&store.db, account, device, bytes.ok_or(Error(400))?),
+        "block" => {
+            let id = body["id"].as_str().ok_or(Error(400))?;
+            ensure(valid_id(id), 400)?;
+            let block = store
+                .db
+                .query_row(
+                    "SELECT data FROM sync_blocks
                     WHERE account=? AND id=? AND writer IS NULL AND (expires IS NULL OR expires>?)",
-                        params![account, id, now()],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .ok_or(Error(409))?;
-                Ok(Reply::Binary(block))
-            }
-            "commit" => {
-                ensure(pending == (body["op"] == "recover"), 403)?;
-                publish(store, d, account, device, body)?;
-                if commit {
-                    store.db.execute_batch("COMMIT")?;
-                }
-                Ok(Reply::Json(Value::Null))
-            }
-            _ => Err(Error(404)),
+                    params![account, id, now()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(Error(409))?;
+            Ok(Reply::Binary(block))
         }
+        "commit" => {
+            publish(store, d, account, device, body)?;
+            if commit {
+                store.db.execute_batch("COMMIT")?;
+            }
+            Ok(Reply::Json(Value::Null))
+        }
+        _ => Err(Error(404)),
     })();
     if commit && result.is_err() {
         store.db.execute_batch("ROLLBACK")?;
