@@ -144,6 +144,22 @@ Blocking immediately disables the credential, ends forwarding and revokes affect
    The command requires exclusive access to an existing installation. It removes membership (including identified requests), login mappings, grants, the vault, sync data and account usage in one transaction, then truncates the WAL. Installation-wide usage remains charged. An account-specific denial hash expires after 305 seconds, covering already issued JWTs. Expired denials are collected while the service is running. An unknown subject or a failed checkpoint returns an error. Verify the result before restarting, as the deletion can already be committed if a checkpoint fails.
 4. Update the independent recovery state before reopening. Check that the old devices cannot connect and unaffected devices can reconnect. Handle external logs, processors and retained backups separately. This operation cannot erase copies on hosts or other devices.
 
-Restore a stale backup in isolation. It can reintroduce revoked devices and old usage limits. Reconcile membership, grants, key epochs and allowances against independent current records before admitting clients. If that evidence is unavailable, keep the restored credentials offline and establish fresh trust.
+### Rehearse recovery in isolation
+
+Keep the service offline throughout recovery. An old SQLite file can silently reauthorize a removed account, device or route. **Never start Connect on the snapshot.** Use a private, isolated directory and the original installation settings. Keep all other writers and clients out until you have checked the result.
+
+The [fixture exercise](test/protocol.test.mjs) runs with `node --test --test-name-pattern="isolated recovery" test/protocol.test.mjs` and uses two synthetic accounts and a local issuer. The [helper](test/recovery.mjs) uses Node 24.13 and the SQLite online backup API. It runs outside the server image. These commands illustrate the exercise with private test files.
+
+```sh
+node test/recovery.mjs snapshot fixture/connect.sqlite snapshot.sqlite
+node test/recovery.mjs capture current/connect.sqlite state.json
+node test/recovery.mjs restore snapshot.sqlite state.json "$CURRENT_SHA256" new-directory
+```
+
+1. `snapshot` includes committed WAL data even with an active writer. Copying just the main file can lose committed rows. Protect the snapshot against disclosure and modification.
+2. `capture` reads one consistent transaction from an **independent, trusted current database** after the last change. In the exercise the original fixture survives, so it supplies this state after a block, a revocation and an erasure. The sensitive record includes device and grant metadata, credential hashes, encrypted envelopes, the vault, denials, usage and a digest over current sync data. Protect it separately. The command prints its SHA-256 digest.
+3. Before recovery, authenticate both inputs and obtain `CURRENT_SHA256` from an independently trusted, up-to-date source. A checksum stored with the snapshot or recomputed from a supplied record cannot prove freshness. The exercise provides no off-site storage, encryption or freshness service. If the latest state cannot be established, **keep access closed**.
+4. `restore` requires a new directory. It replaces the entire directory of permissions and usage counters with the confirmed state, drops deleted accounts, pending enrollments, temporary sessions and uncommitted or retired blocks, and preserves pending revocations for operators. It checks the installation, schema, current account set, epochs, revisions and ciphertext of all retained manifests, snapshots and live blocks. A missing or changed payload requires a matching snapshot. It checks SQLite integrity, foreign keys and storage totals and checkpoints the WAL before naming the result `connect.sqlite`.
+5. In isolation, confirm denial of removed accounts, old sessions, blocked devices and revoked routes. Check current usage, the surviving device’s connection and its encrypted sync data. Reconcile independent host access separately. Restarting a directory cannot revoke an independent host session or erase a retained snapshot.
 
 Code is licensed under MPL-2.0. See [trademarks](TRADEMARK.md) and the [font license](web/OFL.txt).

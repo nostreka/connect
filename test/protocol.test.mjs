@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
 import { createECDH, createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import test from "node:test";
 import { erase, start } from "./server.mjs";
+import { capture, restore, snapshot } from "./recovery.mjs";
 
 const ISSUER = "https://issuer.example.org";
 const digest = value => createHash("sha256").update(value).digest("base64url");
@@ -877,4 +878,94 @@ test("offline account erasure closes access and purges the directory and encrypt
   for (const device of [owner, operator, pending]) assert.equal((await post(after, "status", device.token)).status, 401);
   assert.equal((await post(after, "fleet", other)).status, 200);
   await openChannel(await control(t, after, second.owner), await control(t, after, second.operator, ["host"]), second.host);
+});
+
+// A WAL snapshot from before erasure, block and revocation must never decide who gets access after recovery.
+test("isolated recovery keeps only currently authorized access and matching live ciphertext", { timeout: 60000 }, async t => {
+  const removed = new Set();
+  const srv = await start(t, { removed });
+  const login = srv.token(), other = srv.token({ sub: "other", sid: "elsewhere" });
+  const ended = srv.token({ sub: "other", sid: "logout" });
+  const gone = await enrolled(srv, login);
+  const deleted = await sidebar(srv, gone.owner);
+  const { owner, operator, host, tet } = await enrolled(srv, other);
+  const { id, data, box } = await sidebar(srv, owner);
+  const blocked = await linkDevice(srv, other), tab = await linkDevice(srv, other);
+  const restricted = makeGrant(operator.id, blocked.id, "host"), temporary = makeGrant(operator.id, tab.id, "tet");
+  const retiring = makeGrant(operator.id, blocked.id, "tet");
+  assert.equal((await post(srv, "approve", owner.token, { id: blocked.id, routes: [restricted.grant, retiring.grant] })).status, 204);
+  assert.equal((await post(srv, "revoke", owner.token, { id: retiring.id })).status, 204);
+  assert.equal((await post(srv, "approve", owner.token, { id: tab.id, temporary: true, routes: [temporary.grant] })).status, 204);
+  const client = await control(t, srv, owner), op = await control(t, srv, operator, ["host", "tet"]);
+  const cut = await openChannel(client, op, tet);
+  const path = join(srv.data, "connect.sqlite");
+  const dir = mkdtempSync(join(tmpdir(), "connect-rehearsal-"));
+  const copy = join(dir, "snapshot.sqlite"), stale = join(dir, "before.json"), current = join(dir, "current.json");
+  const target = join(dir, "restored");
+  let after;
+  t.after(async () => { await after?.stop(); rmSync(dir, { recursive: true, force: true }); });
+  const pending = await linkDevice(srv, other);
+  assert.ok(statSync(path + "-wal").size > 0);
+  // The uncheckpointed enrollment must appear in the online backup even though the main file lacks it.
+  assert.ok(!readFileSync(path).includes(pending.id));
+  await snapshot(path, copy);
+  const original = readFileSync(copy);
+  assert.ok(original.includes(pending.id));
+  capture(copy, stale);
+  assert.equal((await post(srv, "block", other, { id: blocked.id })).status, 204);
+  assert.equal((await post(srv, "revoke", owner.token, { id: tet.id })).status, 204);
+  assert.equal((await op.event("closed")).channel, cut);
+  assert.equal((await post(srv, "logout", ended)).status, 204);
+  const vault = opaque(128);
+  assert.equal((await post(srv, "vault", owner.token, { box: vault })).status, 204);
+  assert.deepEqual((await post(srv, "vault", owner.token)).json, { box: vault });
+  await srv.stop();
+  removed.add("member");
+  assert.equal(erase(srv, "member").status, 0);
+  const expected = capture(path, current);
+  await assert.rejects(restore(copy, join(dir, "missing.json"), expected, target), { code: "ENOENT" });
+  await assert.rejects(restore(copy, current, undefined, target), /independent state/);
+  await assert.rejects(restore(copy, stale, expected, target), /independent state/);
+  const wrong = join(dir, "mismatch.sqlite");
+  for (const [sql, error] of [
+    ["UPDATE installation SET instance='another'", /Wrong installation/],
+    ["UPDATE accounts SET epoch=epoch+1", /current sync data/],
+    ["DELETE FROM sync_blocks WHERE expires IS NULL", /current sync data/],
+  ]) {
+    copyFileSync(copy, wrong);
+    const db = new DatabaseSync(wrong);
+    try { db.exec(sql); } finally { db.close(); }
+    await assert.rejects(restore(wrong, current, expected, target), error);
+    assert.ok(!existsSync(target));
+  }
+  await restore(copy, current, expected, target);
+  await assert.rejects(restore(copy, current, expected, target), { code: "EEXIST" });
+  assert.ok(readFileSync(copy).equals(original));
+  assert.ok(!readFileSync(join(target, "connect.sqlite")).includes(deleted.data));
+  const db = new DatabaseSync(join(target, "connect.sqlite"), { readOnly: true });
+  try {
+    assert.deepEqual({ ...db.prepare("SELECT bytes,blocks FROM sync_usage").get() }, { bytes: box.length + data.length, blocks: 1 });
+    assert.equal(db.prepare("SELECT sum(bytes) AS total FROM egress WHERE account=''").get().total,
+      deleted.data.length + data.length + vault.length);
+    assert.equal(db.prepare("SELECT 1 FROM egress WHERE account=?").get(srv.account), undefined);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM accounts").get().n, 1);
+  } finally { db.close(); }
+  after = await start(t, { data: target, port: new URL(srv.origin).port, removed });
+  for (const token of [login, ended]) assert.equal((await post(after, "fleet", token)).status, 401);
+  for (const device of [gone.owner, gone.operator, blocked, tab, pending]) {
+    assert.equal((await post(after, "status", device.token)).status, 401);
+  }
+  assert.ok((await post(after, "fleet", other)).json.devices.some(d => d.id === blocked.id && d.blocked));
+  const status = (await post(after, "status", operator.token)).json;
+  for (const route of [retiring, tet, restricted, temporary]) {
+    assert.ok(status.routes.some(r => r.id === route.id && r.pending && !r.box));
+    assert.equal(await dialWs(t, after.origin, { id: route.id, token: route.b, nonce: opaque() }).closed(), 4003);
+  }
+  assert.deepEqual((await post(after, "vault", owner.token)).json, { box: vault });
+  assert.equal((await post(after, "/v2/sync/head", owner.token, { revision: 0 })).json.box, box);
+  assert.deepEqual((await post(after, "/v2/sync/block", owner.token, { id })).body, data);
+  const allowed = await control(t, after, owner), operatorAgain = await control(t, after, operator, ["host", "tet"]);
+  allowed.send({ type: "open", id: tet.id, token: tet.b, nonce: opaque(), wire: 2 });
+  assert.equal((await allowed.event("refused")).reason, "revoked");
+  await openChannel(allowed, operatorAgain, host);
 });
