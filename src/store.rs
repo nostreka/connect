@@ -47,8 +47,10 @@ CREATE TABLE IF NOT EXISTS routes (
   id TEXT PRIMARY KEY, host TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
   device TEXT NOT NULL, service TEXT NOT NULL, issuer TEXT NOT NULL,
   hostAuth TEXT, deviceAuth TEXT, hostBox TEXT, deviceBox TEXT,
-  pending INTEGER NOT NULL DEFAULT 0, UNIQUE(host,device,service)
+  pending INTEGER NOT NULL DEFAULT 0
 );
+CREATE UNIQUE INDEX IF NOT EXISTS unique_service ON routes(host,device,service)
+  WHERE service!='guidance';
 CREATE TRIGGER IF NOT EXISTS retire_routes AFTER DELETE ON devices BEGIN
   UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, hostBox=NULL, deviceBox=NULL
     WHERE device=OLD.id OR issuer=OLD.id;
@@ -335,7 +337,27 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
+        // Older databases enforce one grant per service and pair. Guidance
+        // scopes are private and each needs its own revocable route.
+        let old_routes: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('routes') WHERE origin='u')",
+            [],
+            |row| row.get(0),
+        )?;
+        if old_routes {
+            db.execute_batch(
+                "DROP TRIGGER IF EXISTS retire_routes;
+                DROP INDEX IF EXISTS routes_device;
+                DROP INDEX IF EXISTS routes_issuer;
+                ALTER TABLE routes RENAME TO previous_routes;",
+            )?;
+        }
         db.execute_batch(SCHEMA_SQL)?;
+        if old_routes {
+            db.execute_batch("INSERT INTO routes(id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox,pending)
+                SELECT id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox,pending FROM previous_routes;
+                DROP TABLE previous_routes;")?;
+        }
         let fields = {
             let mut stmt = db.prepare("PRAGMA table_info(devices)")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
@@ -1111,6 +1133,8 @@ impl Store {
             .get("deviceBox")
             .and_then(Value::as_str)
             .ok_or(Error(400))?;
+        let guidance = service == "guidance";
+        let limit = if guidance { 8192 } else { 2048 };
         ensure(
             valid_id(id)
                 && valid_id(host_id)
@@ -1119,9 +1143,9 @@ impl Store {
                 && valid_id(device_auth)
                 && host_id != device_id_str
                 && host_auth != device_auth
-                && SERVICES.contains(&service)
-                && encoded(host_box, 80, 2048)
-                && encoded(device_box, 80, 2048),
+                && (guidance || SERVICES.contains(&service))
+                && encoded(host_box, 80, limit)
+                && encoded(device_box, 80, limit),
             400,
         )?;
 
@@ -1133,12 +1157,31 @@ impl Store {
                 && host.operator != 0
                 && host.expires.is_none()
                 && host.approved_by.as_deref() == Some(ctx.id)
-                && host_services.iter().any(|s| s == service)
+                && host_services
+                    .iter()
+                    .any(|s| s == if guidance { "tet" } else { service })
                 && client.account.as_deref() == Some(account)
                 && client.expires.is_none(),
             403,
         )?;
-        if service == "tools" {
+        if guidance {
+            ensure(!ro.contains_key("guidance"), 400)?;
+            let count: i64 = self.db.query_row(
+                "SELECT COUNT(*) FROM routes r JOIN devices h ON h.id=r.host
+                 WHERE h.account=? AND r.service='guidance'",
+                [account],
+                |r| r.get(0),
+            )?;
+            ensure(count < 128, 429)?;
+            if client.operator != 0 {
+                let offers: Vec<String> = serde_json::from_str(&client.services)?;
+                ensure(
+                    client.approved_by.as_deref() == Some(ctx.id)
+                        && offers.iter().any(|s| s == "tools"),
+                    403,
+                )?;
+            }
+        } else if service == "tools" {
             let client_services: Vec<String> = serde_json::from_str(&client.services)?;
             ensure(
                 client.operator != 0
@@ -1151,7 +1194,7 @@ impl Store {
         }
 
         let home = match service {
-            "tet" => Some(host_id),
+            "tet" | "guidance" => Some(host_id),
             "tools" => Some(device_id_str),
             _ => None,
         };
@@ -1161,7 +1204,7 @@ impl Store {
                 .prepare_cached(
                     "SELECT 1 FROM routes r JOIN devices h ON h.id=r.host \
                      WHERE h.account=?1 AND r.pending=0 \
-                       AND ((r.service='tet' AND r.host!=?2) OR (r.service='tools' AND r.device!=?2))",
+                       AND ((r.service IN ('tet','guidance') AND r.host!=?2) OR (r.service='tools' AND r.device!=?2))",
                 )?
                 .query_row(params![account, home_id], |_| Ok(()))
                 .optional()?

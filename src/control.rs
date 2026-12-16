@@ -95,7 +95,14 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn serves(&self, device: &str, service: &str) -> bool {
-        self.device == device && self.services.iter().any(|s| s == service) && self.out.open()
+        // A Tet endpoint hosts both protocols. Each channel still needs
+        // its own distinct route, proof and encrypted service binding.
+        let endpoint = if service == "guidance" {
+            "tet"
+        } else {
+            service
+        };
+        self.device == device && self.services.iter().any(|s| s == endpoint) && self.out.open()
     }
 }
 

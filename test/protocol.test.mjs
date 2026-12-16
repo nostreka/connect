@@ -444,6 +444,25 @@ async function relay(t, srv, endpoint) {
   return data;
 }
 
+// Revoking one guidance scope must leave the contact and other Spaces on that home usable.
+test("guidance has independent encrypted grants on the Tet endpoint", async t => {
+  const srv = await start(t);
+  const { owner, operator, tet } = await enrolled(srv);
+  const edit = makeGrant(operator.id, owner.id, "guidance");
+  const other = makeGrant(operator.id, owner.id, "guidance");
+  const grant = body => post(srv, "grant", owner.token, body);
+  assert.equal((await grant({ ...edit.grant, guidance: {} })).status, 400);
+  assert.equal((await grant(edit.grant)).status, 204);
+  assert.equal((await grant(other.grant)).status, 204);
+  const device = await control(t, srv, owner);
+  const host = await control(t, srv, operator, ["tet"]);
+  const channel = await openChannel(device, host, edit);
+  assert.equal((await post(srv, "revoke", owner.token, { id: edit.id })).status, 204);
+  for (const ep of [device, host]) assert.equal((await ep.event("closed")).channel, channel);
+  assert.ok(await openChannel(device, host, other));
+  assert.ok(await openChannel(device, host, tet));
+});
+
 // Catches stale authorizations, leaked service notifications and unintended
 // disconnection of unrelated channels on a shared endpoint.
 test("v2 pairs on demand, scopes hints, leases and revocation, and introduces a waiting v1 peer", { timeout: 15000 }, async t => {
