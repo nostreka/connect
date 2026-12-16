@@ -14,7 +14,7 @@ node --test test/*.test.mjs
 cargo run --release --locked
 ```
 
-Open `http://127.0.0.1:8765` from the same computer. Start enrollment from **Tools → Connected computers** in Nostreka. At `/`, sign in to list or block devices. Set `CONNECT_AI_DIR` to also serve the trusted web client at `/app/`.
+Open `http://127.0.0.1:8765` from the same computer. Start enrollment from **Tools → Fleet** in Nostreka. At `/`, sign in to list or block devices. Set `CONNECT_AI_DIR` to also serve the trusted web client at `/app/`.
 
 The service listens on IPv4 loopback by default. A liveness probe can request `GET /healthz`.
 
@@ -29,6 +29,8 @@ The service listens on IPv4 loopback by default. A liveness probe can request `G
 - `CONNECT_AI_DIR` is optional. Point it at a compatible, extracted [Nostreka AI](https://github.com/nostreka/nostreka) package containing the web assets, transport and Connect client. Connect reads a fixed set of assets from that directory at startup. The browser runs Clerk on the management and sign-in pages. The separate `/app/` document runs scripts from the static package. Anyone who can replace the web client can read secrets entered there. Protect the package, server and origin accordingly.
 
 For multiple computers, use an HTTPS reverse proxy. Preserve the external Host, Origin and Authorization headers, paths and WebSocket upgrades on `/v1/relay`, `/v2/control` and `/v2/relay`. Forward the complete `/v2/` prefix, including binary HTTPS requests. Keep `Referrer-Policy: strict-origin` on the sign-in pages. Allow 17 MiB request bodies for a 16 MiB encoded encrypted snapshot plus metadata, at least 30 seconds for long polling and more than 60 seconds of idle time on WebSockets. Allow enough open files for both client and upstream sockets at the proxy. The server caps upgraded sockets at 16,384, including up to 1,024 legacy sockets. Keep credentials, tickets, account IDs and request and response bodies out of logs. Anyone who can reach the listener can start enrollment. Restrict access, rate-limit requests and review Clerk production settings before exposing an instance.
+
+The public service at `https://ai.nos.re` shows its terms and privacy notice before loading Clerk or pairing a web tab. Other installations provide their own service information. Connect serves its licenses and a link to the matching sources at `/NOTICES.txt`.
 
 ## Upgrade from 0.2.1 or earlier
 
@@ -99,7 +101,7 @@ The image includes management and sign-in pages. For `/app/`, verify the Linux h
 --mount type=bind,src=/srv/nostreka-ai,dst=/opt/nostreka-ai,readonly
 ```
 
-Keep the archive’s directory and file permissions (0755 and 0644 for web assets). Connect checks the `connect-api` marker in `web/page/index.html` for version `4` at startup. It serves only selected files from `web/page`, `client/view`, `shared` and `overlay`. It does not execute the host package. Never mount a live home directory or expose a Seszat endpoint.
+Keep the archive’s directory and file permissions (0755 and 0644 for web assets). Connect checks the `connect-api` marker in `web/page/index.html` for version `4` at startup. It serves `client/NOTICES` at `/app/NOTICES.txt` and selected files from `web/page`, `client/view`, `shared` and `overlay`. It does not execute the host package. Never mount a live home directory or expose a Seszat endpoint.
 
 ## Manage devices and unlock
 
