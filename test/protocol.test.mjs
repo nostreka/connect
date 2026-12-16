@@ -336,6 +336,32 @@ test("/v1/relay enforces auth, forwards ciphertext and closes bound routes on re
   assert.equal(await wsDev.closed(), 4000);
 });
 
+// Adding sync later must preserve both service grants and never reopen device enrollment.
+test("a paired browser can receive one sidebar key from its approver", async t => {
+  const srv = await start(t);
+  const { owner, operator } = await enrolled(srv);
+  const browser = await linkDevice(srv, srv.token());
+  const routes = ["host", "tet"].map(service => makeGrant(operator.id, browser.id, service).grant);
+  const approve = body => post(srv, "approve", owner.token, { id: browser.id, ...body });
+  const status = async () => (await post(srv, "status", browser.token)).json;
+  assert.equal((await approve({ routes })).status, 204);
+  const before = await status();
+  assert.ok(!before.syncAvailable && !before.key);
+  const box = opaque(128);
+  assert.equal((await post(srv, "start", owner.token, { key: opaque(64), box })).status, 204);
+  assert.equal((await status()).syncAvailable, true);
+  const update = { epoch: 1, revision: 1, key: opaque(64), box };
+  for (const extra of [{ manager: true }, { routes }, { trustOperator: true }, { revision: 0 }]) {
+    assert.equal((await approve({ ...update, ...extra })).status, 409);
+  }
+  assert.equal((await approve(update)).status, 204);
+  const after = await status();
+  assert.deepEqual(after.routes, before.routes);
+  assert.ok(!after.syncAvailable && !after.manager);
+  assert.equal(after.key.box, update.key);
+  assert.equal((await approve({ ...update, revision: 2 })).status, 409);
+});
+
 // Catches regressions in binary/JSON sidebar snapshot interop, waiting binary long-poll wakeup and CAS 409 conflicts.
 test("binary sidebar snapshots interop with JSON, wake binary long-poll readers and enforce CAS", { timeout: 10_000 }, async t => {
   const srv = await start(t);

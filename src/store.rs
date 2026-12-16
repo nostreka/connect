@@ -1022,7 +1022,11 @@ impl Store {
 
         let routes = self.routes(ctx, account)?;
         let mut devices = Vec::new();
+        let mut sync_available = false;
         for row in self.roster(account, now_ms)? {
+            if ctx.approved_by == Some(&row.id) && row.manager && row.sidebar && !row.blocked {
+                sync_available = true;
+            }
             let visible = ctx.manager
                 || row.id == ctx.id
                 || (ctx.key_box.is_some() && row.sidebar)
@@ -1055,6 +1059,10 @@ impl Store {
         map.insert("manager".into(), json!(ctx.manager));
         map.insert("devices".into(), Value::Array(devices));
         map.insert("routes".into(), Value::Array(routes));
+        if sync_available && !ctx.operator && ctx.key_box.is_none() && self.find(ctx.id)?.is_some()
+        {
+            map.insert("syncAvailable".into(), json!(true));
+        }
         if ctx.operator {
             map.insert("accountId".into(), json!(account));
         }
@@ -1299,7 +1307,20 @@ impl Store {
                     && other.expires.is_none_or(|e| e > now_ms),
                 404,
             )?;
-            ensure(other.expires.is_some(), 409)?;
+            // After pairing, only the original approver may add a missing
+            // sidebar key. Never repeat enrollment or change service grants.
+            if other.expires.is_none() {
+                ensure(
+                    has_key
+                        && other.key_box.is_none()
+                        && other.approved_by.as_deref() == Some(ctx.id)
+                        && other.operator == 0
+                        && !manager
+                        && !trust_operator
+                        && routes.is_empty(),
+                    409,
+                )?;
+            }
             ensure(
                 trust_operator == (other.operator != 0)
                     && (!trust_operator || (!has_key && !manager)),
@@ -1322,11 +1343,13 @@ impl Store {
                 None
             };
 
-            this.db
-                .prepare_cached(
-                    "UPDATE devices SET expires=NULL, approvedBy=?1, manager=?2 WHERE id=?3",
-                )?
-                .execute(params![ctx.id, i64::from(manager), id])?;
+            if other.expires.is_some() {
+                this.db
+                    .prepare_cached(
+                        "UPDATE devices SET expires=NULL, approvedBy=?1, manager=?2 WHERE id=?3",
+                    )?
+                    .execute(params![ctx.id, i64::from(manager), id])?;
+            }
             for route in routes {
                 this.add_route_inner(ctx, account, route)?;
             }
