@@ -61,6 +61,7 @@ function makeAiDir(t) {
     mkdirSync(join(dir, sub), { recursive: true });
   }
   for (const [rel, content] of [
+    ["client/NOTICES", "Client notices and corresponding source"],
     ["client/view/app.js", "console.log('nostreka');\n".repeat(40)],
     ["client/view/ui.js", "export {};"],
     ["client/view/view.css", "body{color:inherit}"],
@@ -76,7 +77,7 @@ function makeAiDir(t) {
     ["web/page/web.css", "body{}"],
     ["web/page/bridge.js", "export {};"],
     ["web/page/portal.js", "export {};"],
-    ["web/page/index.html", '<!doctype html><head><meta name="connect-api" content="3"></head><body>Opening the host…</body>'],
+    ["web/page/index.html", '<!doctype html><head><meta name="connect-api" content="4"></head><body>Opening the host…</body>'],
     ["shared/transport.mjs", "export {};"],
     ["overlay/src/zen/urlbar/NostrekaConnect.sys.mjs", "export {};"],
   ]) writeFileSync(join(dir, rel), content);
@@ -186,7 +187,7 @@ test("Clerk RS256 checks, Origin and account restriction reject wrong identities
 });
 
 // A leftover AI bundle, old tab, or private picker must not restore Web access.
-test("management and the static API 3 client cannot resume old Web sessions", async t => {
+test("management and the static API 4 client cannot resume old Web sessions", async t => {
   const srv = await start(t, { aiDir: makeAiDir(t) });
   const jwt = srv.token();
   const root = await fetch(srv.origin);
@@ -203,6 +204,13 @@ test("management and the static API 3 client cannot resume old Web sessions", as
   assert.match(html, /href="\/app\/" target="_blank" rel="noopener noreferrer"/);
   assert.ok(!html.includes(srv.account));
   assert.equal(await (await fetch(srv.origin + "/sign-in?manage")).text(), html);
+  assert.equal(await (await fetch(srv.origin + "/sign-up")).text(), html);
+  // A web bundle without the matching license file used to reach browsers unnoticed.
+  for (const [path, expected] of [["/NOTICES.txt", "Schibsted Grotesk"], ["/OFL.txt", "SIL OPEN FONT LICENSE"], ["/app/NOTICES.txt", "Client notices"]]) {
+    const response = await fetch(srv.origin + path);
+    assert.match(response.headers.get("content-type"), /^text\/plain/);
+    assert.ok((await response.text()).includes(expected));
+  }
   for (const file of ["session", "web-access", "app.js", "preview.html", "device.js", "portal.js",
     "transport.mjs", "NostrekaConnect.sys.mjs"]) {
     assert.equal((await fetch(srv.origin + "/" + file)).status, 404);

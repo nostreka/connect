@@ -2,10 +2,28 @@
 "use strict";
 
 const get = id => document.getElementById(id);
+const service = document.querySelector('meta[name="public-service"]')?.content;
+const pl = navigator.language.startsWith("pl");
+const t = (en, polish) => pl ? polish : en;
+const lang = pl ? "pl" : "en";
+const acceptance = "connect-terms";
 const pairing = location.pathname === "/sign-in";
 const manage = pairing && new URLSearchParams(location.search).has("manage");
 const slot = manage ? "connect-manager-request" : "connect-request";
 const id = pairing && (location.hash ? location.hash.slice(1) : sessionStorage.getItem(slot));
+
+get("licenses").textContent = t("Licenses and source", "Licencje i kod źródłowy");
+if (service) {
+  for (const [label, href] of [
+    [t("Terms", "Regulamin"), "/terms." + lang + ".html"],
+    [t("Privacy", "Prywatność"), "/privacy." + lang + ".html"],
+    [t("Contact", "Kontakt"), "mailto:hello@nostreka.com"],
+  ]) {
+    const link = document.createElement("a");
+    Object.assign(link, { textContent: label, href, target: "_blank", rel: "noopener noreferrer" });
+    get("licenses").before(link);
+  }
+}
 
 // Persist only the public-key fingerprint across Clerk's redirect. The device
 // credential and the private key never enter the page or its URLs.
@@ -19,7 +37,7 @@ window.addEventListener("pageshow", event => {
 });
 if (pairing && !/^[\w-]{43}$/.test(id ?? "")) {
   sessionStorage.removeItem(slot);
-  show("Connect a computer", "In Nostreka, open Tools → Connected computers and choose Sign in on the computer you want to connect.");
+  show("Connect a computer", "In Nostreka, open Tools → Fleet and choose Sign in on the computer you want to connect.");
   get("cancel").textContent = "Manage devices";
   get("cancel").hidden = false;
 } else {
@@ -32,9 +50,31 @@ if (pairing && !/^[\w-]{43}$/.test(id ?? "")) {
     sessionStorage.removeItem(slot);
     sessionStorage.removeItem("connect-manager-request");
   }
-  signIn().catch(() => {
+  begin().catch(() => {
     show("Sign-in is unavailable", "Reload this page to try again. Your tabs and host access haven’t changed.");
   });
+}
+
+async function begin() {
+  if (service && sessionStorage.getItem(acceptance) !== service) {
+    document.documentElement.lang = lang;
+    show(t("Before you sign in", "Zanim się zalogujesz"),
+      t("Kacper Bąk operates this free alpha. Clerk handles sign-in and checks for abuse using cookies and device data. Access to conversations requires a separate encryption passphrase.",
+        "Bezpłatną wersję alfa prowadzi Kacper Bąk. Clerk obsługuje logowanie i wykrywa nadużycia, korzystając z plików cookie i danych urządzenia. Dostęp do rozmów wymaga osobnej frazy szyfrującej."));
+    get("age").textContent = t("I am at least 18 years old.", "Mam ukończone 18 lat.");
+    get("accept").textContent = t("Accept the terms and continue", "Akceptuję regulamin i przechodzę dalej");
+    const form = get("welcome");
+    get("adult").checked = false;
+    form.hidden = false;
+    await new Promise(resolve => form.addEventListener("submit", event => {
+      event.preventDefault();
+      resolve();
+    }, { once: true }));
+    form.hidden = true;
+    sessionStorage.setItem(acceptance, service);
+    show(t("Signing in…", "Logowanie…"), "");
+  }
+  await signIn();
 }
 
 function show(title, detail) {
@@ -90,8 +130,12 @@ async function signIn() {
     });
     if (pairing) get("message").hidden = true;
     else show("Manage devices", "Sign in to list or block devices. Open Nostreka separately to unlock conversations.");
-    clerk.mountSignIn(get("auth"), { routing: "virtual", forceRedirectUrl: returnTo,
-      signUpForceRedirectUrl: returnTo, withSignUp: !restricted });
+    if (location.pathname === "/sign-up" && !restricted) {
+      clerk.mountSignUp(get("auth"), { routing: "virtual", forceRedirectUrl: returnTo });
+    } else {
+      clerk.mountSignIn(get("auth"), { routing: "virtual", forceRedirectUrl: returnTo,
+        signUpForceRedirectUrl: returnTo, withSignUp: !restricted });
+    }
     return;
   }
   const session = clerk.session;
@@ -104,6 +148,7 @@ async function signIn() {
   }
   clerk.addListener(({ session: active }) => {
     if (active?.id !== session.id) {
+      sessionStorage.removeItem(acceptance);
       lockTabs();
       location.replace("/");
     }
@@ -111,6 +156,7 @@ async function signIn() {
   get("account").hidden = false;
   signOut.onclick = async () => {
     lockTabs();
+    sessionStorage.removeItem(acceptance);
     sessionStorage.removeItem(slot);
     get("app").hidden = true;
     get("devices").replaceChildren();
@@ -147,7 +193,7 @@ async function signIn() {
       const response = await post(session, "identify", { id });
       if ([410, 409].includes(response.status)) {
         show("Start a new request", manage ? "Run connect manage in your private terminal and open the new link." :
-          "This request has expired or was already used. Open Connected computers to try again.");
+          "This request has expired or was already used. Open Fleet to try again.");
       } else if (response.status === 403 && restricted) {
         show("Access restricted", "Sign out and use the account invited to this server.");
       } else if (response.status === 204) {

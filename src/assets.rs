@@ -36,6 +36,7 @@ impl Asset {
             "ttf" => "font/ttf",
             "woff2" => "font/woff2",
             "json" => "application/json",
+            "txt" => "text/plain; charset=utf-8",
             _ => "text/html; charset=utf-8",
         };
         let (br, gzip) = if !mime.ends_with("woff2") && bytes.len() >= 256 {
@@ -153,6 +154,27 @@ impl Assets {
         embed!("nostreka.svg", false);
         embed!("nostreka-small.svg", false);
         embed!("SchibstedGrotesk-Variable.ttf", false);
+        embed!("OFL.txt", false);
+        let notices = format!(
+            "Nostreka Connect · Mozilla Public License 2.0\nhttps://github.com/nostreka/connect/releases/tag/v{}\n\nSee connect.tar.gz for the client and server, THIRD_PARTY_NOTICES for Rust licenses, rust-sources.tar.gz and system-sources.tar for dependency sources.\n\n{}\n\nSchibsted Grotesk\n{}",
+            env!("CARGO_PKG_VERSION"),
+            include_str!("../LICENSE"),
+            include_str!("../web/OFL.txt")
+        );
+        files.insert(
+            "/NOTICES.txt".into(),
+            Asset::new("NOTICES.txt", notices, false),
+        );
+        // The operator and terms at ai.nos.re do not apply to self-hosted instances.
+        let service = if origin == "https://ai.nos.re" {
+            embed!("terms.pl.html", false);
+            embed!("terms.en.html", false);
+            embed!("privacy.pl.html", false);
+            embed!("privacy.en.html", false);
+            r#"<meta name="public-service" content="1">"#
+        } else {
+            ""
+        };
         let config = config.to_string();
         let attr = config
             .replace('&', "&amp;")
@@ -160,16 +182,21 @@ impl Assets {
             .replace('<', "&lt;")
             .replace('>', "&gt;");
         let meta = format!(r#"<meta name="connect-config" content="{attr}">"#);
-        let login = include_str!("../web/index.html").replace("</head>", &format!("{meta}</head>"));
+        let login = include_str!("../web/index.html")
+            .replace("</head>", &format!("{meta}{service}</head>"));
         files.insert("/config".into(), Asset::new("config.json", config, false));
         files.insert("/sign-in".into(), Asset::new("index.html", login, false));
         if let Some(root) = dir {
             let page = fs::read_to_string(root.join("web/page/index.html"))?;
-            if !page.contains(r#"<meta name="connect-api" content="3">"#) {
+            if !page.contains(r#"<meta name="connect-api" content="4">"#) {
                 return Err(io::Error::other(
-                    "CONNECT_AI_DIR needs a Nostreka AI web package with Connect API 3",
+                    "CONNECT_AI_DIR needs a Nostreka AI web package with Connect API 4",
                 ));
             }
+            files.insert(
+                "/app/NOTICES.txt".into(),
+                Asset::new("NOTICES.txt", fs::read(root.join("client/NOTICES"))?, true),
+            );
             let mut add = |folder: &str, file: &str| -> io::Result<()> {
                 let bytes = fs::read(root.join(folder).join(file))?;
                 files.insert(format!("/app/{file}"), Asset::new(file, bytes, true));
@@ -211,7 +238,7 @@ impl Assets {
             );
             let page = page.replace(
                 "</head>",
-                r#"<meta name="portal" content="connect"></head>"#,
+                &format!(r#"<meta name="portal" content="connect">{service}</head>"#),
             );
             files.insert("/app/".into(), Asset::new("index.html", page, true));
         }
@@ -225,7 +252,7 @@ impl Assets {
 
     pub fn get(&self, path: &str, headers: &HeaderMap) -> Result<Response> {
         let key = match path {
-            "/" | "/login" => "/sign-in",
+            "/" | "/login" | "/sign-up" => "/sign-in",
             _ => path,
         };
         let asset = self.files.get(key).ok_or(Error(404))?;

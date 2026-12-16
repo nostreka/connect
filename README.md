@@ -99,7 +99,7 @@ The image includes management and sign-in pages. For `/app/`, verify the Linux h
 --mount type=bind,src=/srv/nostreka-ai,dst=/opt/nostreka-ai,readonly
 ```
 
-Keep the archive’s directory and file permissions (0755 and 0644 for web assets). Connect checks the `connect-api` marker in `web/page/index.html` for version `3` at startup. It serves only selected files from `web/page`, `client/view`, `shared` and `overlay`. It does not execute the host package. Never mount a live home directory or expose a Seszat endpoint.
+Keep the archive’s directory and file permissions (0755 and 0644 for web assets). Connect checks the `connect-api` marker in `web/page/index.html` for version `4` at startup. It serves only selected files from `web/page`, `client/view`, `shared` and `overlay`. It does not execute the host package. Never mount a live home directory or expose a Seszat endpoint.
 
 ## Manage devices and unlock
 
