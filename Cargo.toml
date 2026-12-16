@@ -1,6 +1,6 @@
 [package]
 name = "nostreka-connect"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
@@ -14,7 +14,7 @@ flate2 = "1"
 futures-util = { version = "0.3", features = ["sink"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
