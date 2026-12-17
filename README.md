@@ -30,7 +30,7 @@ The service listens on IPv4 loopback by default. A liveness probe can request `G
 
 For multiple computers, use an HTTPS reverse proxy. Preserve the external Host, Origin and Authorization headers, paths and WebSocket upgrades on `/v1/relay`, `/v2/control` and `/v2/relay`. Forward the complete `/v2/` prefix, including binary HTTPS requests. Keep `Referrer-Policy: strict-origin` on the sign-in pages. Allow 17 MiB request bodies for a 16 MiB encoded encrypted snapshot plus metadata, at least 30 seconds for long polling and more than 60 seconds of idle time on WebSockets. Allow enough open files for both client and upstream sockets at the proxy. The server caps upgraded sockets at 16,384, including up to 1,024 legacy sockets. Keep credentials, tickets, account IDs and request and response bodies out of logs. Anyone who can reach the listener can start enrollment. Restrict access, rate-limit requests and review Clerk production settings before exposing an instance.
 
-The public service at `https://ai.nos.re` shows its terms and privacy notice before loading Clerk or pairing a web tab. Other installations provide their own service information. Connect serves its licenses and a link to the matching sources at `/NOTICES.txt`.
+The public service at `https://ai.nos.re` links to its terms and privacy notice on the sign-in and pairing pages. By creating an account, users confirm they are at least 18 and accept the terms. Other installations provide their own service information. Connect serves its licenses and a link to the matching sources at `/NOTICES.txt`.
 
 ## Upgrade from 0.2.2
 

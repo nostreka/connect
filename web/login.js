@@ -6,7 +6,6 @@ const service = document.querySelector('meta[name="public-service"]')?.content;
 const pl = navigator.language.startsWith("pl");
 const t = (en, polish) => pl ? polish : en;
 const lang = pl ? "pl" : "en";
-const acceptance = "connect-terms";
 const pairing = location.pathname === "/sign-in";
 const manage = pairing && new URLSearchParams(location.search).has("manage");
 // Only the app in this tab can prepare an automatic return. Pairing links,
@@ -20,15 +19,18 @@ const id = fromApp ? sessionStorage.getItem(appSlot) :
 
 get("licenses").textContent = t("Licenses and source", "Licencje i kod źródłowy");
 if (service) {
-  for (const [label, href] of [
-    [t("Terms", "Regulamin"), "/terms." + lang + ".html"],
-    [t("Privacy", "Prywatność"), "/privacy." + lang + ".html"],
-    [t("Contact", "Kontakt"), "mailto:hello@nostreka.com"],
-  ]) {
-    const link = document.createElement("a");
-    Object.assign(link, { textContent: label, href, target: "_blank", rel: "noopener noreferrer" });
-    get("licenses").before(link);
-  }
+  document.documentElement.lang = lang;
+  const link = (textContent, href) => Object.assign(document.createElement("a"), {
+    textContent, href, target: "_blank", rel: "noopener noreferrer",
+  });
+  const terms = "/terms." + lang + ".html";
+  get("licenses").before(
+    link(t("Terms", "Regulamin"), terms),
+    link(t("Privacy", "Prywatność"), "/privacy." + lang + ".html"),
+    link(t("Contact", "Kontakt"), "mailto:hello@nostreka.com"),
+  );
+  get("registration").append(t("By creating an account, I confirm that I am at least 18 and accept the ",
+    "Zakładając konto, potwierdzam, że mam ukończone 18 lat i akceptuję "), link(t("terms", "regulamin"), terms), ".");
 }
 
 // Persist only the public-key fingerprint across Clerk's redirect. The device
@@ -63,31 +65,9 @@ if (fromApp && !/^[\w-]{43}$/.test(id ?? "")) {
     sessionStorage.removeItem(slot);
     sessionStorage.removeItem("connect-manager-request");
   }
-  begin().catch(() => {
+  signIn().catch(() => {
     show("Sign-in is unavailable", "Reload this page to try again. Your tabs and host access haven’t changed.");
   });
-}
-
-async function begin() {
-  if (service && sessionStorage.getItem(acceptance) !== service) {
-    document.documentElement.lang = lang;
-    show(t("Before you sign in", "Zanim się zalogujesz"),
-      t("Kacper Bąk operates this free alpha. Clerk handles sign-in and checks for abuse using cookies and device data. Access to conversations requires a separate encryption passphrase.",
-        "Bezpłatną wersję alfa prowadzi Kacper Bąk. Clerk obsługuje logowanie i wykrywa nadużycia, korzystając z plików cookie i danych urządzenia. Dostęp do rozmów wymaga osobnej frazy szyfrującej."));
-    get("age").textContent = t("I am at least 18 years old.", "Mam ukończone 18 lat.");
-    get("accept").textContent = t("Accept the terms and continue", "Akceptuję regulamin i przechodzę dalej");
-    const form = get("welcome");
-    get("adult").checked = false;
-    form.hidden = false;
-    await new Promise(resolve => form.addEventListener("submit", event => {
-      event.preventDefault();
-      resolve();
-    }, { once: true }));
-    form.hidden = true;
-    sessionStorage.setItem(acceptance, service);
-    show(t("Signing in…", "Logowanie…"), "");
-  }
-  await signIn();
 }
 
 function show(title, detail) {
@@ -141,9 +121,10 @@ async function signIn() {
     clerk.addListener(({ session }) => {
       if (session?.status === "active") location.replace(returnTo);
     });
-    if (pairing || fromApp) get("message").hidden = true;
+    const signingUp = location.pathname === "/sign-up" && !restricted;
+    if (pairing || fromApp || signingUp) get("message").hidden = true;
     else show("Manage devices", "Sign in to list or block devices. Open Nostreka separately to unlock conversations.");
-    if (location.pathname === "/sign-up" && !restricted) {
+    if (signingUp) {
       clerk.mountSignUp(get("auth"), { routing: "virtual", forceRedirectUrl: returnTo });
     } else {
       clerk.mountSignIn(get("auth"), { routing: "virtual", forceRedirectUrl: returnTo,
@@ -155,7 +136,6 @@ async function signIn() {
   const signOut = get("sign-out");
   clerk.addListener(({ session: active }) => {
     if (!signOut.disabled && active?.id !== session.id) {
-      sessionStorage.removeItem(acceptance);
       lockTabs(true);
       location.replace("/");
     }
@@ -163,7 +143,6 @@ async function signIn() {
   get("account").hidden = false;
   signOut.onclick = async () => {
     lockTabs(true);
-    sessionStorage.removeItem(acceptance);
     sessionStorage.removeItem(slot);
     get("app").hidden = true;
     get("devices").replaceChildren();

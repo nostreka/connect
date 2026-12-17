@@ -47,13 +47,15 @@ button { cursor: pointer; font: inherit }
   #devices button::after { grid-row: 1; line-height: 1 }
   #devices span { grid-column: 1 / -1; font-size: .84rem }
 }
-#continue, #accept { width: 100%; padding: 12px; font-weight: 570; font-size: .96rem; border: 0; border-radius: 11px; background: var(--ink); color: var(--paper) }
-#continue:hover, #accept:hover { opacity: .88 }
+#continue { width: 100%; padding: 12px; font-weight: 570; font-size: .96rem; border: 0; border-radius: 11px; background: var(--ink); color: var(--paper) }
+#continue:hover { opacity: .88 }
 #continue:disabled { opacity: .6; cursor: wait }
-#continue:focus-visible, #accept:focus-visible { outline: 2px solid currentColor; outline-offset: -5px }
+#continue:focus-visible { outline: 2px solid currentColor; outline-offset: -5px }
 #footnote { margin: 20px auto 0; text-align: center; font-size: .85rem; max-width: 34ch }
-#welcome label { display: flex; align-items: center; gap: 10px; min-height: 44px; margin: 18px 0 12px; cursor: pointer }
-#adult { margin: 0; width: 18px; height: 18px; accent-color: var(--ink) }
+#registration { display: none; margin-top: 16px; text-align: center; font-size: .9rem }
+/* Clerk can switch to registration without changing the sign-in URL. */
+#auth:has([data-localization-key^="signUp.start.title"]) + #registration:not(:empty) { display: block }
+#registration a { color: var(--ink); text-underline-offset: .18em }
 footer { display: flex; flex-wrap: wrap; column-gap: 16px; margin-top: 20px; font-size: .84rem; color: var(--muted) }
 footer a { line-height: 2.5 }
 footer a, .policy a { color: inherit; text-underline-offset: .18em }
