@@ -5,6 +5,7 @@ use crate::{
     digest,
     error::{Error, Result, ensure},
     now,
+    quota::Tier,
     store::Store,
     valid_id,
 };
@@ -194,7 +195,7 @@ pub fn decorate(db: &Connection, d: &Value, result: &mut Value) -> Result<()> {
     Ok(())
 }
 
-fn stage(db: &Connection, account: &str, device: &str, bytes: &[u8]) -> Result<Reply> {
+fn stage(db: &Connection, account: &str, device: &str, bytes: &[u8], tier: Tier) -> Result<Reply> {
     ensure(bytes.len() >= 43 + 28, 400)?;
     ensure(bytes.len() <= 43 + BLOCK, 413)?;
     let (id, data) = bytes.split_at(43);
@@ -207,15 +208,30 @@ fn stage(db: &Connection, account: &str, device: &str, bytes: &[u8]) -> Result<R
         "INSERT INTO sync_blocks(account,id,data,writer,expires)
         SELECT ?1,?2,?3,?4,?5 FROM sync_usage WHERE id=1
           AND blocks<1000000
-          AND (SELECT count(*)<4096 AND coalesce(sum(length(data)),0)+length(?3)<=?6
+          AND (SELECT count(*)<?6 AND coalesce(sum(length(data)),0)+length(?3)<=?7
                FROM sync_blocks WHERE account=?1)",
-        params![account, id, data, device, now() + LIFETIME, 128 * MIB],
+        params![
+            account,
+            id,
+            data,
+            device,
+            now() + LIFETIME,
+            tier.sync_total_blocks,
+            tier.sync_total_bytes
+        ],
     )?;
     ensure(rows == 1, 429)?;
     Ok(Reply::Json(Value::Null))
 }
 
-fn publish(store: &mut Store, d: &Value, account: &str, device: &str, body: &Value) -> Result<()> {
+fn publish(
+    store: &mut Store,
+    d: &Value,
+    account: &str,
+    device: &str,
+    body: &Value,
+    tier: Tier,
+) -> Result<()> {
     let revision = body["revision"].as_i64().ok_or(Error(400))?;
     let epoch = body["epoch"].as_i64().ok_or(Error(400))?;
     let op = body["op"].as_str().ok_or(Error(400))?;
@@ -247,7 +263,10 @@ fn publish(store: &mut Store, d: &Value, account: &str, device: &str, body: &Val
     }
     let live = body["live"].as_array().ok_or(Error(400))?;
     let manifest = body["box"].as_str().ok_or(Error(400))?;
-    ensure(manifest.len() <= MIB as usize && live.len() <= 1024, 413)?;
+    ensure(
+        manifest.len() <= MIB as usize && live.len() <= tier.sync_live_blocks,
+        413,
+    )?;
     ensure(
         !live.is_empty() && live.iter().all(|id| id.as_str().is_some_and(valid_id)),
         400,
@@ -263,8 +282,8 @@ fn publish(store: &mut Store, d: &Value, account: &str, device: &str, body: &Val
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     ensure(count == live.len(), 409)?;
-    ensure(size <= 32 * MIB, 413)?;
-    store.dispatch_in_transaction(d, if converting { "write" } else { op }, body)?;
+    ensure(size <= tier.sync_live_bytes, 413)?;
+    store.dispatch_in_transaction(d, if converting { "write" } else { op }, body, tier)?;
     // Reject a metadata-only mutation mislabeled as a sync commit.
     ensure(
         store.db.query_row(
@@ -298,6 +317,7 @@ pub fn handle(
     action: &str,
     body: &Value,
     bytes: Option<&[u8]>,
+    tier: Tier,
 ) -> Result<Reply> {
     let account = d["account"].as_str().ok_or(Error(403))?;
     let device = d["id"].as_str().ok_or(Error(403))?;
@@ -305,14 +325,14 @@ pub fn handle(
     ensure(bytes.is_some() == (action == "stage"), 415)?;
     if action == "head" {
         ensure(migrated(&store.db, account)?, 409)?;
-        return Ok(Reply::Json(store.dispatch(d, "read", body)?));
+        return Ok(Reply::Json(store.dispatch(d, "read", body, tier)?));
     }
     let commit = action == "commit" && store.db.is_autocommit();
     if commit {
         store.db.execute_batch("BEGIN IMMEDIATE")?;
     }
     let result = (|| match action {
-        "stage" => stage(&store.db, account, device, bytes.ok_or(Error(400))?),
+        "stage" => stage(&store.db, account, device, bytes.ok_or(Error(400))?, tier),
         "block" => {
             let id = body["id"].as_str().ok_or(Error(400))?;
             ensure(valid_id(id), 400)?;
@@ -329,7 +349,7 @@ pub fn handle(
             Ok(Reply::Binary(block))
         }
         "commit" => {
-            publish(store, d, account, device, body)?;
+            publish(store, d, account, device, body, tier)?;
             if commit {
                 store.db.execute_batch("COMMIT")?;
             }

@@ -25,6 +25,7 @@ The service listens on IPv4 loopback by default. A liveness probe can request `G
 - `CLERK_AUDIENCE` adds an audience check when your Clerk session tokens include one. Connect always verifies the signature, issuer, authorized party, session, subject and lifetime.
 - `CONNECT_ALLOWED_ACCOUNT_ID` restricts the whole instance to one existing Clerk account. Use the unpadded base64url SHA-256 digest of the exact issuer, a NUL byte and the subject in UTF-8. An empty or malformed value prevents startup. Omitting it allows any valid account from the configured issuer, so require this variable in your deployment for a restricted instance.
 - `CONNECT_PROXY_IP` names a single trusted immediate reverse proxy by IP. Have it **overwrite** `X-Real-IP` with the actual client IP. Connect rejects missing or malformed values from that proxy and ignores client-supplied forwarding headers from all other sources. Without this setting all requests from a proxy share its source limits.
+- `CONNECT_TIERS_FILE` is an optional path to a JSON file (at most 1 MiB) defining named per-account limit tiers (`tiers`) and static account-to-tier overrides (`accounts`, keyed by the same account ID digest as `CONNECT_ALLOWED_ACCOUNT_ID`). See [Account tiers](#account-tiers).
 - `CONNECT_STUN` is an optional STUN server you operate or trust, for example `stun:stun.example.org:3478`. Without it, peers can still try reachable local addresses and use the encrypted relay.
 - `CONNECT_AI_DIR` is optional. Point it at a compatible, extracted [Nostreka AI](https://github.com/nostreka/nostreka) package containing the web assets, transport and Connect client. Connect reads a fixed set of assets from that directory at startup. The browser runs Clerk on the management and sign-in pages. The separate `/app/` document runs scripts from the static package. Anyone who can replace the web client can read secrets entered there. Protect the package, server and origin accordingly.
 
@@ -56,6 +57,46 @@ The following settings are integer MiB per UTC day. Set a limit to zero to disab
 Connect reserves relay bytes in SQLite in chunks up to 256 KiB and returns unused credit when an idle account is released or on a clean shutdown. An abrupt stop may overcount the last reservation. Downloads are charged by payload size. Retransmissions count again. Direct WebRTC traffic, static assets, signaling, TLS and proxy overhead are outside these counters. Compare them with actual network usage. Source and request limits still apply. Reserve disk space for WAL, staging and backups.
 
 Downloads of public assets larger than 8 KiB share a 32 MiB/s limit with a 64 MiB burst, measured after content encoding. The relay paces traffic at 4 MiB/s per account and 64 MiB/s in total, with an initial burst. A frame including its header fits in 64 KiB. Queue limits are 256 KiB per channel direction, 1 MiB per data socket and 64 MiB globally. Control sockets have their own 128 KiB queue. A `relay_limited` event carries the next UTC reset time. Direct setup, sign-out and access changes remain available. A sync limit returns `429`. Overload returns `503`. Retry with backoff and keep local changes.
+
+### Account tiers
+
+Set `CONNECT_TIERS_FILE` to override per-account limits by tier while keeping installation-wide ceilings (`CONNECT_RELAY_TOTAL_MIB`, `CONNECT_SYNC_TOTAL_MIB`, the 64 MiB/s global relay rate, global memory/socket pools and the 16 GiB / 1M block sync ceiling) in place.
+
+```json
+{
+  "tiers": {
+    "owner": {
+      "relayMib": 51200,
+      "syncMib": 10240,
+      "relayRateMib": 32,
+      "relayBurstMib": 32,
+      "devices": 256,
+      "guidanceRoutes": 1024,
+      "syncLiveMib": 128,
+      "syncLiveBlocks": 4096,
+      "syncTotalMib": 512,
+      "syncTotalBlocks": 16384,
+      "controlClients": 512,
+      "channels": 2048,
+      "channelsPerDevice": 512,
+      "legacyPairs": 1024,
+      "subscriptions": 1024,
+      "tickets": 512,
+      "requestsPerSec": 512,
+      "requestsBurst": 1024,
+      "opensPerSec": 128,
+      "opensBurst": 512,
+      "signalsKibPerSec": 1024,
+      "signalsBurstKib": 4096
+    }
+  },
+  "accounts": {
+    "<account-id>": "owner"
+  }
+}
+```
+
+Any omitted field in a named tier inherits from `default` (built-in defaults overlaid by `tiers.default`, then by explicit `CONNECT_RELAY_MIB` / `CONNECT_SYNC_MIB`). When resolving an account's tier, static assignments in `accounts` take precedence over rows in the SQLite `account_tiers` table; unknown stored tier names fall back to `default`. Offline account erasure removes the account's `account_tiers` row, and `test/recovery.mjs` preserves `account_tiers` with the rest of the control state.
 
 ## Image sources and notices
 

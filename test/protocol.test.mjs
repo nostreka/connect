@@ -847,6 +847,13 @@ test("offline account erasure closes access and purges the directory and encrypt
   assert.match(erase(srv, "member").stderr, /already in use/);
   assert.equal((await post(srv, "fleet", login)).status, 200);
   await srv.stop();
+  {
+    const db = new DatabaseSync(join(srv.data, "connect.sqlite"));
+    try {
+      db.prepare("INSERT INTO account_tiers(account,tier,updated) VALUES(?,?,1),(?,?,1)")
+        .run(srv.account, "owner", digest(ISSUER + "\0other"), "pro");
+    } finally { db.close(); }
+  }
   await Promise.all([client.closed(), op.closed()]);
   removed.add("member");
   assert.throws(() => srv.token(), /removed/);
@@ -861,10 +868,11 @@ test("offline account erasure closes access and purges the directory and encrypt
   try {
     assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
     assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
-    for (const table of ["accounts", "identities", "vaults", "devices", "sync_heads", "sync_blocks", "egress"]) {
+    for (const table of ["accounts", "identities", "vaults", "devices", "sync_heads", "sync_blocks", "egress", "account_tiers"]) {
       const column = table === "accounts" ? "id" : "account";
       assert.equal(db.prepare(`SELECT 1 FROM ${table} WHERE ${column}=?`).get(srv.account), undefined);
     }
+    assert.equal(db.prepare("SELECT tier FROM account_tiers WHERE account=?").get(digest(ISSUER + "\0other"))?.tier, "pro");
     assert.equal(db.prepare("SELECT count(*) AS n FROM routes").get().n, 2);
     assert.ok(db.prepare("SELECT 1 FROM egress WHERE account='' AND bytes>0").get());
     assert.deepEqual({ ...db.prepare("SELECT bytes,blocks FROM sync_usage").get() }, { bytes: 0, blocks: 0 });
@@ -968,4 +976,84 @@ test("isolated recovery keeps only currently authorized access and matching live
   allowed.send({ type: "open", id: tet.id, token: tet.b, nonce: opaque(), wire: 2 });
   assert.equal((await allowed.event("refused")).reason, "revoked");
   await openChannel(allowed, operatorAgain, host);
+});
+
+// Catches regressions in per-account tier enforcement across static config overrides and SQLite account_tiers.
+test("account tiers raise relay and device limits per account from config and SQLite", { timeout: 20000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "connect-tiers-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ownerAccount = digest(ISSUER + "\0member");
+  const paidAccount = digest(ISSUER + "\0paid");
+  const tiersPath = join(dir, "tiers.json");
+  writeFileSync(tiersPath, JSON.stringify({
+    tiers: {
+      default: { relayMib: 1, devices: 2 },
+      pro: { relayMib: 2, devices: 3 },
+      owner: { relayMib: 4, relayRateMib: 32, relayBurstMib: 32, devices: 4 },
+    },
+    accounts: {
+      [ownerAccount]: "owner",
+    },
+  }));
+  const limits = { CONNECT_TIERS_FILE: tiersPath };
+  let srv = await start(t, { limits });
+  const data = srv.data;
+  const port = new URL(srv.origin).port;
+  await srv.stop();
+  {
+    const db = new DatabaseSync(join(data, "connect.sqlite"));
+    try {
+      db.prepare("INSERT INTO account_tiers(account,tier,updated) VALUES(?,?,1)").run(paidAccount, "pro");
+    } finally { db.close(); }
+  }
+  srv = await start(t, { data, port, limits });
+  const ownerJwt = srv.token();
+  const freeJwt = srv.token({ sub: "other", sid: "free-sess" });
+  const paidJwt = srv.token({ sub: "paid", sid: "paid-sess" });
+
+  // Free account (default tier: 2 devices, 1 MiB relay) hits device cap on 3rd device and relay_limited after 1 MiB.
+  const free = await enrolled(srv, freeJwt);
+  const freeExtra = (await post(srv, "link", opaque(), { publicKey: genKey() })).json.id;
+  assert.equal((await post(srv, "identify", freeJwt, { id: freeExtra })).status, 429);
+  {
+    const device = await control(t, srv, free.owner), op = await control(t, srv, free.operator, ["host"]);
+    const channel = await openChannel(device, op, free.host);
+    const from = await relay(t, srv, device), to = await relay(t, srv, op);
+    await Promise.all([device.event("relayed"), op.event("relayed")]);
+    const packet = randomBytes(65536);
+    packet.writeUInt32BE(channel);
+    packet[4] = 1;
+    for (let i = 0; i < 16; i++) {
+      from.ws.send(packet);
+      assert.ok(packet.equals(await to.next()));
+    }
+    from.ws.send(packet);
+    assert.ok((await device.event("relay_limited")).retryAt > Date.now());
+  }
+
+  // Static owner tier (4 devices, 4 MiB relay) enrolls 4 devices and forwards > 1 MiB without relay_limited.
+  const privileged = await enrolled(srv, ownerJwt);
+  await linkDevice(srv, ownerJwt);
+  await linkDevice(srv, ownerJwt);
+  const ownerOverflow = (await post(srv, "link", opaque(), { publicKey: genKey() })).json.id;
+  assert.equal((await post(srv, "identify", ownerJwt, { id: ownerOverflow })).status, 429);
+  {
+    const device = await control(t, srv, privileged.owner), op = await control(t, srv, privileged.operator, ["host"]);
+    const channel = await openChannel(device, op, privileged.host);
+    const from = await relay(t, srv, device), to = await relay(t, srv, op);
+    await Promise.all([device.event("relayed"), op.event("relayed")]);
+    const packet = randomBytes(65536);
+    packet.writeUInt32BE(channel);
+    packet[4] = 1;
+    for (let i = 0; i < 20; i++) {
+      from.ws.send(packet);
+      assert.ok(packet.equals(await to.next()));
+    }
+  }
+
+  // SQLite-backed pro tier (3 devices) admits 3 devices and rejects the 4th.
+  await enrolled(srv, paidJwt);
+  await linkDevice(srv, paidJwt);
+  const paidOverflow = (await post(srv, "link", opaque(), { publicKey: genKey() })).json.id;
+  assert.equal((await post(srv, "identify", paidJwt, { id: paidOverflow })).status, 429);
 });

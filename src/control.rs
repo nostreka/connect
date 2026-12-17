@@ -42,11 +42,11 @@ pub struct Tickets {
 }
 
 impl Tickets {
-    fn issue(&mut self, account: &str, device: &str, kind: Kind) -> Result<String> {
+    fn issue(&mut self, account: &str, device: &str, kind: Kind, limit: usize) -> Result<String> {
         self.expire(now());
         ensure(self.expiry.len() < 32_768, 429)?;
         let count = self.counts.entry(account.to_owned()).or_default();
-        ensure(*count < 128, 429)?;
+        ensure(*count < limit, 429)?;
         *count += 1;
         let token = random();
         let hash = digest(&token);
@@ -150,7 +150,10 @@ fn channel(v: &Value) -> Result<u32> {
 
 impl State {
     pub fn attach(&mut self, account: &str, device: &str, auth: String) -> Result<Reply> {
-        let ticket = self.tickets.issue(account, device, Kind::Device(auth))?;
+        let limit = self.tier(account)?.tickets;
+        let ticket = self
+            .tickets
+            .issue(account, device, Kind::Device(auth), limit)?;
         Ok(Reply::Json(
             json!({"wire":2,"ticket":ticket,"instance":self.instance,
             "relay":format!("{}/v2/relay",self.origin.replacen("http","ws",1))}),
@@ -245,7 +248,7 @@ impl State {
         // must never leave a registered operator without a socket owner.
         let hosting = !services.is_empty();
         let waiting = self
-            .room(&account)
+            .room(&account)?
             .legacy
             .iter()
             .filter(|(_, pair)| pair.waits())
@@ -268,7 +271,7 @@ impl State {
                 }
             }
         }
-        let room = self.room(&account);
+        let room = self.room(&account)?;
         let duplicate = room
             .clients
             .iter()
@@ -282,7 +285,7 @@ impl State {
         for id in duplicate {
             room.disconnect(id, 4000);
         }
-        ensure(room.clients.len() < 128, 429)?;
+        ensure(room.clients.len() < room.tier.control_clients, 429)?;
         let id = out.id;
         room.clients.insert(
             id,
@@ -317,8 +320,11 @@ impl State {
         if kind == "signal" {
             let room = self.rooms.get_mut(account).ok_or(Error(410))?;
             ensure(
-                room.signals
-                    .take(string(v, "data")?.len() + 64, 128 * 1024, 512 * 1024),
+                room.signals.take(
+                    string(v, "data")?.len() + 64,
+                    room.tier.signals_rate,
+                    room.tier.signals_burst,
+                ),
                 429,
             )?;
         }
@@ -327,12 +333,14 @@ impl State {
         ensure(ep.out.open(), 403)?;
         match kind {
             "ticket" => {
-                let token = self.tickets.issue(account, &ep.device, Kind::Relay(id))?;
+                let token =
+                    self.tickets
+                        .issue(account, &ep.device, Kind::Relay(id), room.tier.tickets)?;
                 ep.out.event(json!({"type":"ticket","ticket":token}));
             }
             "subscribe" => {
                 let ids = v["ids"].as_array().ok_or(Error(400))?;
-                ensure(ids.len() <= 96, 400)?;
+                ensure(ids.len() <= room.tier.channels_per_device, 400)?;
                 let mut subscriptions = HashMap::new();
                 for key in ids {
                     let route = key.as_str().filter(|s| valid_id(s)).ok_or(Error(400))?;
@@ -417,7 +425,7 @@ impl State {
                 let challenge = string(v, "challenge")?;
                 ensure(!challenge.is_empty() && challenge.len() <= 64, 400)?;
                 let requested = v["channels"].as_array().ok_or(Error(400))?;
-                ensure(requested.len() <= 512, 400)?;
+                ensure(requested.len() <= room.tier.channels, 400)?;
                 let mut granted = Vec::new();
                 for n in requested {
                     let Some(key) = n.as_u64().and_then(|v| u32::try_from(v).ok()) else {
@@ -536,9 +544,12 @@ impl Room {
         if self.legacy.contains_key(route) {
             return refuse("busy");
         }
-        if self.channels.len() >= 512
-            || self.channels.values().filter(|c| c.device == id).count() >= 96
-            || !self.opens.take(1, 24, 96)
+        if self.channels.len() >= self.tier.channels
+            || self.channels.values().filter(|c| c.device == id).count()
+                >= self.tier.channels_per_device
+            || !self
+                .opens
+                .take(1, self.tier.opens_rate, self.tier.opens_burst)
         {
             return refuse("overloaded");
         }

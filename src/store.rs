@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::error::{Error, Result, ensure};
+use crate::quota::Tier;
 use crate::{digest, now, valid_id};
 
 const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
@@ -16,7 +17,6 @@ const RAW_SNAPSHOT_LIMIT: usize = 12 * 1024 * 1024;
 const MIN_RAW_SNAPSHOT: usize = 30;
 const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
 const SERVICES: &[&str] = &["host", "tet", "tools"];
-const MAX_DEVICES: i64 = 32;
 const LINK_TTL_MS: i64 = 10 * 60 * 1000;
 const TEMPORARY_TTL_MS: i64 = 30 * 60 * 1000;
 
@@ -343,6 +343,7 @@ pub fn delete_account(path: &Path, origin: &str, external: &str) -> Result<()> {
     tx.execute("DELETE FROM identities WHERE account=?", [&account])?;
     tx.execute("DELETE FROM vaults WHERE account=?", [&account])?;
     tx.execute("DELETE FROM egress WHERE account=?", [&account])?;
+    tx.execute("DELETE FROM account_tiers WHERE account=?", [&account])?;
     let accounts = tx.execute("DELETE FROM accounts WHERE id=?", [&account])?;
     ensure(accounts + devices > 0, 404)?;
     tx.commit()?;
@@ -644,11 +645,17 @@ impl Store {
         })
     }
 
-    pub fn identify(&mut self, id: &str, account: &str) -> Result<()> {
-        self.identify_at(id, account, now())
+    pub fn identify(&mut self, id: &str, account: &str, max_devices: i64) -> Result<()> {
+        self.identify_at(id, account, max_devices, now())
     }
 
-    fn identify_at(&mut self, id: &str, account: &str, now_ms: i64) -> Result<()> {
+    fn identify_at(
+        &mut self,
+        id: &str,
+        account: &str,
+        max_devices: i64,
+        now_ms: i64,
+    ) -> Result<()> {
         ensure(valid_id(id) && valid_id(account), 400)?;
         self.check_allowed(account)?;
         let in_tx = !self.db.is_autocommit();
@@ -665,7 +672,7 @@ impl Store {
                     "SELECT COUNT(*) FROM devices WHERE account = ?1 AND (expires IS NULL OR expires > ?2)",
                 )?
                 .query_row(params![account, now_ms], |row| row.get(0))?;
-            ensure(active < MAX_DEVICES, 429)?;
+            ensure(active < max_devices, 429)?;
             this.db
                 .prepare_cached("UPDATE devices SET account = ?1 WHERE id = ?2")?
                 .execute(params![account, id])?;
@@ -877,9 +884,9 @@ impl Store {
         }
     }
 
-    pub fn dispatch(&mut self, d: &Value, action: &str, body: &Value) -> Result<Value> {
+    pub fn dispatch(&mut self, d: &Value, action: &str, body: &Value, tier: Tier) -> Result<Value> {
         let in_tx = !self.db.is_autocommit();
-        self.dispatch_inner(d, action, body, now(), in_tx)
+        self.dispatch_inner(d, action, body, tier, now(), in_tx)
     }
 
     pub fn dispatch_in_transaction(
@@ -887,8 +894,9 @@ impl Store {
         d: &Value,
         action: &str,
         body: &Value,
+        tier: Tier,
     ) -> Result<Value> {
-        self.dispatch_inner(d, action, body, now(), true)
+        self.dispatch_inner(d, action, body, tier, now(), true)
     }
 
     fn dispatch_inner(
@@ -896,6 +904,7 @@ impl Store {
         d: &Value,
         action: &str,
         body: &Value,
+        tier: Tier,
         now_ms: i64,
         in_tx: bool,
     ) -> Result<Value> {
@@ -921,7 +930,7 @@ impl Store {
 
         match action {
             "approve" => {
-                self.approve(&ctx, account, body, now_ms, in_tx)?;
+                self.approve(&ctx, account, body, tier, now_ms, in_tx)?;
                 Ok(Value::Null)
             }
             "remove" => {
@@ -929,7 +938,9 @@ impl Store {
                 Ok(Value::Null)
             }
             "grant" => {
-                self.run_tx(in_tx, |this| this.add_route_inner(&ctx, account, body))?;
+                self.run_tx(in_tx, |this| {
+                    this.add_route_inner(&ctx, account, body, tier.guidance_routes)
+                })?;
                 Ok(Value::Null)
             }
             "revoke" | "retire" => {
@@ -1171,7 +1182,13 @@ impl Store {
         })
     }
 
-    fn add_route_inner(&mut self, ctx: &DeviceCtx<'_>, account: &str, r: &Value) -> Result<()> {
+    fn add_route_inner(
+        &mut self,
+        ctx: &DeviceCtx<'_>,
+        account: &str,
+        r: &Value,
+        max_guidance_routes: i64,
+    ) -> Result<()> {
         let ro = r.as_object().ok_or(Error(400))?;
         ensure(
             ctx.manager
@@ -1263,7 +1280,7 @@ impl Store {
                 [account],
                 |r| r.get(0),
             )?;
-            ensure(count < 128, 429)?;
+            ensure(count < max_guidance_routes, 429)?;
             if client.operator != 0 {
                 let offers: Vec<String> = serde_json::from_str(&client.services)?;
                 ensure(
@@ -1329,6 +1346,7 @@ impl Store {
         ctx: &DeviceCtx<'_>,
         account: &str,
         body: &Value,
+        tier: Tier,
         now_ms: i64,
         in_tx: bool,
     ) -> Result<()> {
@@ -1342,7 +1360,10 @@ impl Store {
         let routes: &[Value] = match obj.get("routes") {
             None => &[],
             Some(Value::Array(items)) => {
-                ensure(items.len() <= (MAX_DEVICES as usize) * 3, 400)?;
+                ensure(
+                    items.len() <= (tier.devices as usize).saturating_mul(3),
+                    400,
+                )?;
                 items.as_slice()
             }
             Some(_) => return Err(Error(400)),
@@ -1419,7 +1440,7 @@ impl Store {
                     .execute(params![ctx.id, i64::from(manager), id])?;
             }
             for route in routes {
-                this.add_route_inner(ctx, account, route)?;
+                this.add_route_inner(ctx, account, route, tier.guidance_routes)?;
             }
             if temporary {
                 this.db.execute(
