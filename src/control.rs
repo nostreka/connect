@@ -821,7 +821,11 @@ impl Room {
             .chain(self.clients.values().flat_map(|ep| ep.subscriptions.keys()))
             .collect::<HashSet<_>>();
         for route in routes {
-            if store.authorize(route, None, None)?.is_none() {
+            if route.starts_with("person/") {
+                if store.person_pair(route, None)?.is_none() {
+                    retire.push((route.clone(), 4003));
+                }
+            } else if store.authorize(route, None, None)?.is_none() {
                 retire.push((route.clone(), 4003));
             } else if let Some(tet) = self.legacy.get(route).and_then(Pair::with_tet)
                 && store.authorize(route, None, Some(tet))?.is_none()

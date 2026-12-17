@@ -12,6 +12,8 @@ use crate::error::{Error, Result, ensure};
 use crate::quota::Tier;
 use crate::{digest, now, valid_id};
 
+mod people;
+
 const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
 const RAW_SNAPSHOT_LIMIT: usize = 12 * 1024 * 1024;
 const MIN_RAW_SNAPSHOT: usize = 30;
@@ -54,6 +56,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS unique_service ON routes(host,device,service)
 CREATE TRIGGER IF NOT EXISTS retire_routes AFTER DELETE ON devices BEGIN
   UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, hostBox=NULL, deviceBox=NULL
     WHERE device=OLD.id OR issuer=OLD.id;
+END;
+CREATE TABLE IF NOT EXISTS person_consents (
+  id TEXT PRIMARY KEY, home TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  peer TEXT NOT NULL, issuer TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  auth TEXT NOT NULL, box TEXT NOT NULL, UNIQUE(home,peer)
+);
+CREATE TRIGGER IF NOT EXISTS withdraw_person AFTER DELETE ON person_consents BEGIN
+  DELETE FROM person_consents WHERE home=OLD.peer AND peer=OLD.home;
 END;
 DROP TABLE IF EXISTS deliveries;
 DROP TABLE IF EXISTS recoveries;
@@ -732,6 +742,10 @@ impl Store {
         )?;
         ensure(count == 1, 404)?;
         self.db.execute(
+            "DELETE FROM person_consents WHERE home=?1 OR issuer=?1",
+            [id],
+        )?;
+        self.db.execute(
             "UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, hostBox=NULL, deviceBox=NULL
              WHERE host=?1 OR device=?1 OR issuer=?1",
             [id],
@@ -957,6 +971,7 @@ impl Store {
                 self.remove(&ctx, account, body, now_ms, in_tx)?;
                 Ok(Value::Null)
             }
+            "person" => self.consent(&ctx, account, body, tier.devices),
             "grant" => {
                 self.run_tx(in_tx, |this| {
                     this.add_route_inner(&ctx, account, body, tier.guidance_routes)
@@ -967,6 +982,9 @@ impl Store {
                 let obj = body.as_object().ok_or(Error(400))?;
                 let route_id = obj.get("id").and_then(Value::as_str).ok_or(Error(400))?;
                 ensure(valid_id(route_id), 400)?;
+                if action == "revoke" && body["service"] == "person" {
+                    return self.withdraw(&ctx, account, route_id);
+                }
                 self.run_tx(in_tx, |this| {
                     let route = this
                         .db
@@ -1133,6 +1151,9 @@ impl Store {
         map.insert("manager".into(), json!(ctx.manager));
         map.insert("devices".into(), Value::Array(devices));
         map.insert("routes".into(), Value::Array(routes));
+        if ctx.manager || ctx.operator {
+            map.insert("people".into(), self.people(ctx, account)?);
+        }
         if sync_available && !ctx.operator && ctx.key_box.is_none() && self.find(ctx.id)?.is_some()
         {
             map.insert("syncAvailable".into(), json!(true));
@@ -1201,6 +1222,22 @@ impl Store {
                 ])?;
             Ok(())
         })
+    }
+
+    fn require_home(&self, account: &str, home_id: &str) -> Result<()> {
+        let conflict = self
+                .db
+                .prepare_cached(
+                    "SELECT 1 FROM routes r JOIN devices h ON h.id=r.host \
+                     WHERE h.account=?1 AND r.pending=0 \
+                       AND ((r.service IN ('tet','guidance') AND r.host!=?2) OR (r.service='tools' AND r.device!=?2))
+                     UNION ALL SELECT 1 FROM person_consents p JOIN devices h ON h.id=p.home
+                     WHERE h.account=?1 AND p.home!=?2",
+                )?
+                .query_row(params![account, home_id], |_| Ok(()))
+                .optional()?
+                .is_some();
+        ensure(!conflict, 409)
     }
 
     fn add_route_inner(
@@ -1329,17 +1366,7 @@ impl Store {
             _ => None,
         };
         if let Some(home_id) = home {
-            let conflict = self
-                .db
-                .prepare_cached(
-                    "SELECT 1 FROM routes r JOIN devices h ON h.id=r.host \
-                     WHERE h.account=?1 AND r.pending=0 \
-                       AND ((r.service IN ('tet','guidance') AND r.host!=?2) OR (r.service='tools' AND r.device!=?2))",
-                )?
-                .query_row(params![account, home_id], |_| Ok(()))
-                .optional()?
-                .is_some();
-            ensure(!conflict, 409)?;
+            self.require_home(account, home_id)?;
         }
 
         let changes = self

@@ -33,6 +33,14 @@ For multiple computers, use an HTTPS reverse proxy. Preserve the external Host, 
 
 The public service at `https://ai.nos.re` links to its terms and privacy notice on the sign-in and pairing pages. By creating an account, users confirm they are at least 18 and accept the terms. Other installations provide their own service information. Connect serves its licenses and a link to the matching sources at `/NOTICES.txt`.
 
+## Questions between Tet homes
+
+Each owner uses Fleet on a trusted device to approve the other home’s full public ID. `POST /v1/person` stores one consent from the manager that verified the local Tet operator. An account can keep up to its device limit in consents, all for its one home. A single consent stays private to its account. Only reciprocal consents between different accounts expose the peer’s public key to the homes. A restricted installation does not accept these grants.
+
+Each manager seals its relay credential and the chosen peer identity to its own home. The homes verify their pinned managers and peer keys and encrypt questions and answers end to end. Connect sees identifiers, public keys, timing and traffic sizes. It cannot verify the content of encrypted frames. The receiving Tet accepts only the person protocol. There is no cross-account service route, device enrollment, directory listing or history endpoint.
+
+`/v1/relay` pairs the two independent proofs under `person/<left consent>/<right consent>` in ascending home ID order. Existing relay limits and accounting apply to the first home’s account. Either manager can call `POST /v1/revoke` with `service` set to `person` and its local consent ID. Withdrawal, blocking or removing an endpoint or its issuer drops both consents and closes the relay before commit. Restoring access requires both owners to approve again.
+
 ## Upgrade from 0.2.2
 
 Keep the existing origin, issuer and data directory. Update the host and Tet operators before enabling the matching API 5 website. Connect adds an expiry field for temporary editing permissions. Fleet vaults, paired devices, existing grants and encrypted sync data remain in place.

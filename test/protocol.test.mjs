@@ -455,6 +455,52 @@ async function enrolled(srv, jwt = srv.token()) {
   return { owner, operator, host, tet };
 }
 
+// A unilateral consent must never expose another account or leave a usable relay after withdrawal.
+test("person relay requires both home managers and either can end the live pair", { timeout: 20000 }, async t => {
+  const srv = await start(t);
+  const a = await enrolled(srv);
+  const b = await enrolled(srv, srv.token({ sub: "second", sid: "elsewhere" }));
+  const [left, right] = a.operator.id < b.operator.id ? [a, b] : [b, a];
+  const status = async device => (await post(srv, "status", device.token)).json;
+  for (const revoker of [right, left]) {
+    const token = opaque(), other = opaque();
+    const consent = (home, peer, secret) => ({ id: opaque(), home: home.operator.id, peer: peer.operator.id,
+      auth: digest(secret), box: opaque(96) });
+    const p = consent(left, right, token), q = consent(right, left, other);
+    const id = `person/${p.id}/${q.id}`;
+    const hello = { id, token, nonce: opaque() };
+    assert.equal((await post(srv, "person", left.operator.token, p)).status, 403);
+    assert.equal((await post(srv, "person", right.owner.token, p)).status, 403);
+    assert.equal((await post(srv, "person", left.owner.token, { ...p, service: "host" })).status, 400);
+    assert.equal((await post(srv, "person", left.owner.token, p)).status, 204);
+    assert.deepEqual((await status(right.owner)).people, []);
+    assert.deepEqual((await status(left.operator)).people, []);
+    assert.equal(await dialWs(t, srv.origin, hello).closed(), 4003);
+    assert.equal((await post(srv, "person", right.owner.token, q)).status, 204);
+    const home = await status(left.operator);
+    assert.equal(home.people[0].box, p.box);
+    assert.equal(home.people[0].publicKey, right.operator.publicKey);
+    assert.equal(home.people[0].other, q.id);
+    assert.ok(!home.devices.some(d => d.id === q.home));
+    assert.ok(!home.routes.some(r => r.device === q.home || r.host === q.home));
+    assert.equal(await dialWs(t, srv.origin, { ...hello, withTet: left.tet.id }).closed(), 4003);
+    const first = dialWs(t, srv.origin, hello);
+    const second = dialWs(t, srv.origin, { id, token: other, nonce: opaque() });
+    assert.equal(await second.next(), hello.nonce);
+    await first.next();
+    const frame = randomBytes(64);
+    second.ws.send(frame);
+    assert.deepEqual(await first.next(), frame);
+    const body = { id: revoker === left ? p.id : q.id, service: "person" };
+    assert.equal((await post(srv, "revoke", revoker.owner.token, body)).status, 204);
+    assert.equal(await first.closed(), 4003);
+    assert.equal(await second.closed(), 4003);
+    assert.equal(await dialWs(t, srv.origin, hello).closed(), 4003);
+    assert.deepEqual((await status(left.owner)).people, []);
+    assert.deepEqual((await status(right.owner)).people, []);
+  }
+});
+
 async function control(t, srv, device, services = [], extra = {}) {
   const response = await fetch(srv.origin + "/v2/attach", { method: "POST",
     headers: { Authorization: "Bearer " + device.token, "Content-Type": "application/json" }, body: "{}" });

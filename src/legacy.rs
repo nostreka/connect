@@ -3,7 +3,7 @@
 //! operator connects on demand to a waiting legacy client.
 use crate::{
     directory::{Room, State},
-    error::{Result, ensure},
+    error::{Error, Result, ensure},
     relay::{Lease, Outbox, Port, Session},
     valid_id,
 };
@@ -61,7 +61,14 @@ impl State {
             valid_id(&hello.nonce) && hello.with_tet.as_deref().is_none_or(valid_id),
             400,
         )?;
-        let grant = self.authorize(&hello.id, &hello.token, hello.with_tet.as_deref())?;
+        let grant = if hello.id.starts_with("person/") {
+            ensure(hello.with_tet.is_none() && valid_id(&hello.token), 403)?;
+            self.store
+                .person_pair(&hello.id, Some(&hello.token))?
+                .ok_or(Error(403))?
+        } else {
+            self.authorize(&hello.id, &hello.token, hello.with_tet.as_deref())?
+        };
         let is_host = grant.side == "host";
         ensure(is_host || hello.with_tet.is_none(), 403)?;
         let room = self.room(&grant.account)?;
