@@ -171,7 +171,7 @@ impl Assets {
             embed!("terms.en.html", false);
             embed!("privacy.pl.html", false);
             embed!("privacy.en.html", false);
-            r#"<meta name="public-service" content="1">"#
+            r#"<meta name="public-service" content="2">"#
         } else {
             ""
         };
@@ -188,9 +188,9 @@ impl Assets {
         files.insert("/sign-in".into(), Asset::new("index.html", login, false));
         if let Some(root) = dir {
             let page = fs::read_to_string(root.join("web/page/index.html"))?;
-            if !page.contains(r#"<meta name="connect-api" content="4">"#) {
+            if !page.contains(r#"<meta name="connect-api" content="5">"#) {
                 return Err(io::Error::other(
-                    "CONNECT_AI_DIR needs a Nostreka AI web package with Connect API 4",
+                    "CONNECT_AI_DIR needs a Nostreka AI web package with Connect API 5",
                 ));
             }
             files.insert(
@@ -224,6 +224,7 @@ impl Assets {
                 "portal.js",
                 "exchange.js",
                 "device.js",
+                "profile.js",
                 "nostreka.svg",
             ] {
                 add("web/page", file)?;
@@ -251,6 +252,13 @@ impl Assets {
     }
 
     pub fn get(&self, path: &str, headers: &HeaderMap) -> Result<Response> {
+        if path == "/" && self.files.contains_key("/app/") {
+            return Ok((
+                StatusCode::FOUND,
+                [("location", "/app/"), ("cache-control", "no-store")],
+            )
+                .into_response());
+        }
         let key = match path {
             "/" | "/login" | "/sign-up" => "/sign-in",
             _ => path,

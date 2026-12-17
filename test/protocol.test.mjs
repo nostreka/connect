@@ -71,6 +71,7 @@ function makeAiDir(t) {
     ["client/view/inter-latin-wght-normal-6JQDYOT4.woff2", "wOF2-fake-font-data"],
     ["web/page/nostreka.svg", "<svg/>"],
     ["web/page/device.js", "export const version = 3;"],
+    ["web/page/profile.js", "export {};"],
     ["web/page/exchange.js", "export {};"],
     ["shared/channel.mjs", "export {};"],
     ["shared/control.mjs", "export {};"],
@@ -78,7 +79,7 @@ function makeAiDir(t) {
     ["web/page/web.css", "body{}"],
     ["web/page/bridge.js", "export {};"],
     ["web/page/portal.js", "export {};"],
-    ["web/page/index.html", '<!doctype html><head><meta name="connect-api" content="4"></head><body>Opening the host…</body>'],
+    ["web/page/index.html", '<!doctype html><head><meta name="connect-api" content="5"></head><body>Opening the host…</body>'],
     ["shared/transport.mjs", "export {};"],
     ["overlay/src/zen/urlbar/NostrekaConnect.sys.mjs", "export {};"],
   ]) writeFileSync(join(dir, rel), content);
@@ -188,10 +189,13 @@ test("Clerk RS256 checks, Origin and account restriction reject wrong identities
 });
 
 // A leftover AI bundle, old tab, or private picker must not restore Web access.
-test("management and the static API 4 client cannot resume old Web sessions", async t => {
+test("management and the static API 5 client cannot resume old Web sessions", async t => {
   const srv = await start(t, { aiDir: makeAiDir(t) });
   const jwt = srv.token();
-  const root = await fetch(srv.origin);
+  const entry = await fetch(srv.origin, { redirect: "manual" });
+  assert.equal(entry.status, 302);
+  assert.equal(entry.headers.get("location"), "/app/");
+  const root = await fetch(srv.origin + "/login");
   assert.equal(root.status, 200);
   assert.equal(root.headers.get("cache-control"), "no-store");
   assert.equal(root.headers.get("referrer-policy"), "strict-origin");
@@ -202,7 +206,7 @@ test("management and the static API 4 client cannot resume old Web sessions", as
   assert.doesNotMatch(policy, /\/connect|\/relay/);
   const html = await root.text();
   assert.match(html, /name="connect-config"/);
-  assert.match(html, /href="\/app\/" target="_blank" rel="noopener noreferrer"/);
+  assert.match(html, /href="\/app\/">Open Nostreka AI/);
   assert.ok(!html.includes(srv.account));
   assert.equal(await (await fetch(srv.origin + "/sign-in?manage")).text(), html);
   assert.equal(await (await fetch(srv.origin + "/sign-up")).text(), html);
@@ -234,7 +238,7 @@ test("management and the static API 4 client cannot resume old Web sessions", as
   assert.match(csp, /worker-src 'none'/);
   assert.doesNotMatch(csp, /unsafe|clerk|issuer|v1\/relay/i);
   for (const file of ["app.js", "ui.js", "view.css", "web.js", "web.css", "exchange.js", "bridge.js", "portal.js",
-    "connect.mjs", "transport.mjs", "channel.mjs", "control.mjs", "tet-small.svg", "nostreka.svg"]) {
+    "profile.js", "connect.mjs", "transport.mjs", "channel.mjs", "control.mjs", "tet-small.svg", "nostreka.svg"]) {
     assert.equal((await fetch(srv.origin + "/app/" + file)).status, 200);
   }
   assert.equal(await (await fetch(srv.origin + "/app/device.js")).text(), "export const version = 3;");
@@ -451,14 +455,14 @@ async function enrolled(srv, jwt = srv.token()) {
   return { owner, operator, host, tet };
 }
 
-async function control(t, srv, device, services = []) {
+async function control(t, srv, device, services = [], extra = {}) {
   const response = await fetch(srv.origin + "/v2/attach", { method: "POST",
     headers: { Authorization: "Bearer " + device.token, "Content-Type": "application/json" }, body: "{}" });
   assert.equal(response.status, 200);
   const { ticket, wire, relay } = await response.json();
   assert.equal(wire, 2);
   assert.equal(relay, srv.origin.replace(/^http/, "ws") + "/v2/relay");
-  const hello = { ticket, wire, services };
+  const hello = { ticket, wire, services, ...extra };
   const connection = dialWs(t, srv.origin, hello, "/v2/control");
   const ready = await connection.event("ready");
   assert.equal(ready.leaseMs, 15000);
@@ -556,6 +560,80 @@ test("v2 pairs on demand, scopes hints, leases and revocation, and introduces a 
   device.ws.close(1000);
   assert.equal(await device.closed(), 1000);
   assert.equal((await op.event("closed")).channel, b);
+});
+
+// Catches a second tab replacing the first, a revoke or block that leaves
+// another tab's channel, relay binding or hint subscription alive, and a
+// manager gaining concurrent sessions from the client's web flag.
+test("tabs of a remembered web recipient share a grant and all close on revoke and block", { timeout: 15000 }, async t => {
+  const srv = await start(t);
+  const { owner, operator } = await enrolled(srv);
+  const jwt = srv.token();
+  const browser = await linkDevice(srv, jwt);
+  const host = makeGrant(operator.id, browser.id, "host"), tet = makeGrant(operator.id, browser.id, "tet");
+  assert.equal((await post(srv, "approve", owner.token, { id: browser.id, routes: [host.grant, tet.grant] })).status, 204);
+  const op = await control(t, srv, operator, ["host", "tet"]);
+  const tabA = await control(t, srv, browser, [], { web: true });
+  const tabB = await control(t, srv, browser, [], { web: true });
+  const manager = await control(t, srv, owner, [], { web: true });
+  await control(t, srv, owner, [], { web: true });
+  assert.equal(await manager.closed(), 4000);
+
+  tabA.send({ type: "subscribe", ids: [host.id] });
+  assert.deepEqual((await op.event("watch")).services, ["host"]);
+  tabB.send({ type: "subscribe", ids: [host.id, tet.id] });
+  assert.deepEqual((await op.event("watch")).services, ["host", "tet"]);
+  op.send({ type: "hint", service: "host" });
+  for (const tab of [tabA, tabB]) assert.equal((await tab.event("hint")).id, host.id);
+
+  const nonce = opaque(), open = { type: "open", id: host.id, token: host.b, wire: 2 };
+  tabA.send({ ...open, nonce });
+  const { channel: a } = await tabA.event("pending");
+  tabA.send({ ...open, nonce });
+  assert.equal((await tabA.event("pending")).channel, a);
+  tabA.send({ ...open, nonce: opaque() });
+  assert.equal((await tabA.event("refused")).reason, "busy");
+  assert.equal((await op.event("open")).channel, a);
+  op.send({ type: "accept", id: host.id, channel: a, token: host.a, nonce: opaque(), wire: 2 });
+  await Promise.all([tabA.event("connected"), op.event("connected")]);
+  const b = await openChannel(tabB, op, host);
+  assert.notEqual(a, b);
+  const fromA = await relay(t, srv, tabA), fromB = await relay(t, srv, tabB), to = await relay(t, srv, op);
+  assert.equal((await tabA.event("relayed")).channel, a);
+  assert.equal((await tabB.event("relayed")).channel, b);
+  assert.deepEqual([(await op.event("relayed")).channel, (await op.event("relayed")).channel].sort(), [a, b].sort());
+  const packet = key => { const p = randomBytes(64); p.writeUInt32BE(key); p[4] = 0; return p; };
+  for (const [key, data] of [[a, fromA], [b, fromB]]) {
+    to.ws.send(packet(key));
+    assert.equal((await data.next()).readUInt32BE(), key);
+  }
+
+  assert.equal((await post(srv, "revoke", owner.token, { id: host.id })).status, 204);
+  assert.deepEqual((await op.event("watch")).services, ["tet"]);
+  const closed = [await op.event("closed"), await op.event("closed")];
+  assert.deepEqual(closed.map(c => c.channel).sort(), [a, b].sort());
+  assert.ok(closed.every(c => c.code === 4003 && c.reason === "revoked"));
+  for (const [tab, key] of [[tabA, a], [tabB, b]]) assert.equal((await tab.event("closed")).channel, key);
+  op.send({ type: "hint", service: "host" });
+  op.send({ type: "hint", service: "tet" });
+  assert.equal((await tabB.event("hint")).id, tet.id);
+  const c = await openChannel(tabA, op, tet);
+  await Promise.all([tabA.event("relayed"), op.event("relayed")]);
+  for (const key of [a, b, c]) to.ws.send(packet(key));
+  assert.equal((await fromA.next()).readUInt32BE(), c);
+  op.send({ type: "lease", channels: [a, b, c], challenge: "revoked" });
+  assert.deepEqual((await op.event("lease")).channels, [c]);
+
+  assert.equal((await post(srv, "block", jwt, { id: browser.id })).status, 204);
+  for (const socket of [tabA, tabB, fromA, fromB]) assert.equal(await socket.closed(), 4003);
+  op.send({ type: "lease", channels: [c], challenge: "blocked" });
+  const seen = [];
+  let v;
+  while ((v = JSON.parse(await op.next())).type !== "lease") if (v.type !== "changed") seen.push(v);
+  assert.deepEqual(v.channels, []);
+  assert.deepEqual(seen.map(v => v.type).sort(), ["closed", "watch"]);
+  assert.equal(seen.find(v => v.type === "closed").channel, c);
+  assert.deepEqual(seen.find(v => v.type === "watch").services, []);
 });
 
 // A relay allowance must remain spent after a restart without taking down
