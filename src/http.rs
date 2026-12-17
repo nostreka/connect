@@ -101,6 +101,8 @@ pub struct App {
     polls: Arc<Semaphore>,
     large: Arc<Semaphore>,
     blocks: Arc<Semaphore>,
+    max_commit_body: usize,
+    max_json_tokens: usize,
 }
 
 impl App {
@@ -110,6 +112,8 @@ impl App {
         clerk: Clerk,
         dir: Directory,
         assets: Assets,
+        max_commit_body: usize,
+        max_json_tokens: usize,
     ) -> Self {
         let host = origin.split_once("://").unwrap().1.to_owned();
         Self {
@@ -136,6 +140,8 @@ impl App {
             polls: Arc::new(Semaphore::new(16_384)),
             large: Arc::new(Semaphore::new(4)),
             blocks: Arc::new(Semaphore::new(32)),
+            max_commit_body,
+            max_json_tokens,
         }
     }
 
@@ -271,7 +277,7 @@ impl App {
         let raw = action == "sync/stage" || action == "write" && media == OCTET;
         let limit = match action {
             "sync/stage" => 512 * 1024 + 43,
-            "sync/commit" => 2 * MIB,
+            "sync/commit" => self.max_commit_body,
             // A sleeping long poll retains its parsed request for up to 20s.
             "read" | "status" | "fleet" | "block" | "sync/head" | "sync/block" => 1024,
             "write" if raw => 12 * MIB,
@@ -329,12 +335,13 @@ impl App {
             };
             (fields, Some(data))
         } else {
+            let max_tokens = self.max_json_tokens;
             let value: Value = if data.len() > SMALL {
-                tokio::task::spawn_blocking(move || parse_json(&data))
+                tokio::task::spawn_blocking(move || parse_json(&data, max_tokens))
                     .await
                     .map_err(|_| Error(503))??
             } else {
-                parse_json(&data)?
+                parse_json(&data, max_tokens)?
             };
             ensure(value.is_object(), 400)?;
             (value, None)
@@ -364,15 +371,14 @@ fn acquire(pool: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
     pool.clone().try_acquire_owned().map_err(|_| Error(503))
 }
 
-fn parse_json(bytes: &[u8]) -> Result<Value> {
-    // Large fields are opaque base64url strings. Even a full commit has at
-    // most 1,024 block IDs and 32 key envelopes. Cap structure separately so
+fn parse_json(bytes: &[u8], max_tokens: usize) -> Result<Value> {
+    // Large fields are opaque base64url strings. Cap structure separately so
     // a large array of tiny JSON values cannot amplify the body limit in RAM.
     ensure(
         bytes
             .iter()
             .filter(|b| matches!(b, b'[' | b'{' | b','))
-            .nth(4096)
+            .nth(max_tokens)
             .is_none(),
         413,
     )?;

@@ -38,40 +38,55 @@ fn conversion_fences_legacy_clients_only_after_publication() -> Result<()> {
     declare(&store.db, &manager, &json!({"sync":2}))?;
     decorate(&store.db, &writer, &mut status)?;
     let id = random();
+    let tier = Tier::default();
     let commit = json!({"op":"convert", "convert":status["sync"]["convert"],
                         "revision":7,"epoch":3,"live":[id],"box":random()});
     assert!(matches!(
-        handle(&mut store, &writer, "commit", &commit, None),
+        handle(&mut store, &writer, "commit", &commit, None, tier),
         Err(Error(409))
     ));
     guard(&store.db, &writer, "read", &json!({}))?;
     assert_eq!(
-        store.dispatch(&writer, "read", &json!({"revision":0}))?["box"],
+        store.dispatch(&writer, "read", &json!({"revision":0}), tier)?["box"],
         old
     );
     let upload = [id.as_bytes(), &[42; 48]].concat();
-    handle(&mut store, &writer, "stage", &json!({}), Some(&upload))?;
+    handle(
+        &mut store,
+        &writer,
+        "stage",
+        &json!({}),
+        Some(&upload),
+        tier,
+    )?;
     declare(&store.db, &manager, &json!({}))?;
     assert!(matches!(
-        handle(&mut store, &writer, "commit", &commit, None),
+        handle(&mut store, &writer, "commit", &commit, None, tier),
         Err(Error(409))
     ));
     declare(&store.db, &manager, &json!({"sync":2}))?;
-    handle(&mut store, &writer, "commit", &commit, None)?;
+    handle(&mut store, &writer, "commit", &commit, None, tier)?;
     for action in ["read", "write"] {
         assert_eq!(
             guard(&store.db, &writer, action, &json!({})).unwrap_err().0,
             426
         );
     }
-    let Reply::Json(head) = handle(&mut store, &writer, "head", &json!({"revision":0}), None)?
+    let Reply::Json(head) = handle(
+        &mut store,
+        &writer,
+        "head",
+        &json!({"revision":0}),
+        None,
+        tier,
+    )?
     else {
         panic!()
     };
     assert_eq!(head["box"], commit["box"]);
     assert_eq!(head["revision"], 8);
     assert_eq!(head["epoch"], 3);
-    let Reply::Binary(block) = handle(&mut store, &writer, "block", &json!({"id":id}), None)?
+    let Reply::Binary(block) = handle(&mut store, &writer, "block", &json!({"id":id}), None, tier)?
     else {
         panic!()
     };
@@ -153,6 +168,7 @@ fn retired_recovery_preserves_only_authorized_sync() -> Result<()> {
     let upload = [random().as_bytes(), &[42; 48]].concat();
     let mut commit = json!({"op":"recover", "revision":7,"epoch":3,"live":[block],"box":random(),
                              "id":id, "key":"A".repeat(88)});
+    let tier = Tier::default();
     for (action, body, data) in [
         ("head", json!({"proof":random()}), None),
         ("block", json!({"id":block}), None),
@@ -160,18 +176,25 @@ fn retired_recovery_preserves_only_authorized_sync() -> Result<()> {
         ("commit", commit.clone(), None),
     ] {
         assert!(matches!(
-            handle(&mut store, &device, action, &body, data),
+            handle(&mut store, &device, action, &body, data, tier),
             Err(Error(403))
         ));
     }
     for op in ["recover", "recovery"] {
         commit["op"] = json!(op);
         assert!(matches!(
-            handle(&mut store, &writer, "commit", &commit, None),
+            handle(&mut store, &writer, "commit", &commit, None, tier),
             Err(Error(400))
         ));
     }
-    let Reply::Json(head) = handle(&mut store, &writer, "head", &json!({"revision":0}), None)?
+    let Reply::Json(head) = handle(
+        &mut store,
+        &writer,
+        "head",
+        &json!({"revision":0}),
+        None,
+        tier,
+    )?
     else {
         panic!()
     };
@@ -180,12 +203,19 @@ fn retired_recovery_preserves_only_authorized_sync() -> Result<()> {
     let mut obsolete = commit.clone();
     obsolete["grant"] = json!({"id":random(), "box":random()});
     assert!(matches!(
-        handle(&mut store, &writer, "commit", &obsolete, None),
+        handle(&mut store, &writer, "commit", &obsolete, None, tier),
         Err(Error(403))
     ));
-    handle(&mut store, &writer, "commit", &commit, None)?;
+    handle(&mut store, &writer, "commit", &commit, None, tier)?;
     let reader = store.device(&id)?;
-    let Reply::Json(head) = handle(&mut store, &reader, "head", &json!({"revision":0}), None)?
+    let Reply::Json(head) = handle(
+        &mut store,
+        &reader,
+        "head",
+        &json!({"revision":0}),
+        None,
+        tier,
+    )?
     else {
         panic!()
     };
@@ -193,7 +223,7 @@ fn retired_recovery_preserves_only_authorized_sync() -> Result<()> {
     assert_eq!(head["revision"], 8);
     assert_eq!(head["epoch"], 3);
     assert!(
-        matches!(handle(&mut store, &reader, "block", &json!({"id":block}), None)?, Reply::Binary(b) if b == [0; 48])
+        matches!(handle(&mut store, &reader, "block", &json!({"id":block}), None, tier)?, Reply::Binary(b) if b == [0; 48])
     );
     Ok(())
 }
