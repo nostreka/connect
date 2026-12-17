@@ -450,6 +450,24 @@ impl State {
         result
     }
 
+    // A block or device deletion can withdraw a pair in another account’s relay room.
+    fn access_with_people<T>(
+        &mut self,
+        account: &str,
+        apply: impl FnOnce(&mut State) -> Result<T>,
+    ) -> Result<T> {
+        self.access(|s| {
+            let partners = s.store.partners(account)?;
+            let result = apply(s)?;
+            let current = s.store.partners(account)?;
+            for (_, peer) in partners.symmetric_difference(&current) {
+                s.invalidate(peer)?;
+                s.changed(peer, "person");
+            }
+            Ok(result)
+        })
+    }
+
     pub fn release(&mut self) {
         for room in self.rooms.values() {
             let _ = room.budget.release(&self.store.db);
@@ -522,7 +540,7 @@ impl State {
                     let tier = self.tier(account)?;
                     self.store.identify(target, account, tier.devices)?;
                 } else {
-                    self.access(|s| {
+                    self.access_with_people(account, |s| {
                         s.store.block(account, target)?;
                         s.invalidate(account)
                     })?;
@@ -641,7 +659,7 @@ impl State {
         }
         if let Some(op) = action.strip_prefix("sync/") {
             let reply = if op == "commit" && body["op"] == "remove" {
-                self.access(|s| {
+                self.access_with_people(account, |s| {
                     let reply = sync::handle(&mut s.store, &d, op, body, None, tier)?;
                     s.invalidate(account)?;
                     Ok(reply)
@@ -683,8 +701,8 @@ impl State {
                 return Ok(Reply::Json(Value::Null));
             }
         }
-        let value = if matches!(action, "remove" | "revoke" | "start") {
-            self.access(|s| {
+        let value = if matches!(action, "remove" | "revoke" | "start" | "person") {
+            self.access_with_people(account, |s| {
                 let result = s.store.dispatch_in_transaction(&d, action, body, tier)?;
                 if action == "start" {
                     s.store.db.execute(
