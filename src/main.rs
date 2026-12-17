@@ -56,16 +56,31 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn allowance(name: &str, default: i64) -> io::Result<i64> {
+fn optional_allowance(name: &str) -> io::Result<Option<i64>> {
     let Some(value) = option(name) else {
-        return Ok(default * MIB as i64);
+        return Ok(None);
     };
     value
         .parse::<i64>()
         .ok()
         .filter(|n| *n >= 0)
         .and_then(|n| n.checked_mul(MIB as i64))
+        .map(Some)
         .ok_or_else(|| invalid(&format!("{name} must be a non-negative number of MiB")))
+}
+
+fn allowance(name: &str, default: i64) -> io::Result<i64> {
+    Ok(optional_allowance(name)?.unwrap_or(default * MIB as i64))
+}
+
+fn load_tiers(path: &str) -> io::Result<String> {
+    let file = fs::File::open(path)?;
+    let mut text = String::new();
+    file.take(MIB as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > MIB {
+        return Err(invalid("CONNECT_TIERS_FILE exceeds 1 MiB"));
+    }
+    Ok(text)
 }
 
 fn valid_stun(value: &str) -> bool {
@@ -169,12 +184,27 @@ async fn start(
         .map(|v| v.parse::<IpAddr>())
         .transpose()
         .map_err(|_| invalid("Invalid CONNECT_PROXY_IP"))?;
-    let limits = Limits {
-        relay: allowance("CONNECT_RELAY_MIB", 1024)?,
-        total: allowance("CONNECT_RELAY_TOTAL_MIB", 102400)?,
-        sync: allowance("CONNECT_SYNC_MIB", 512)?,
-        sync_total: allowance("CONNECT_SYNC_TOTAL_MIB", 51200)?,
-    };
+    let tiers_json = option("CONNECT_TIERS_FILE")
+        .map(|p| load_tiers(&p))
+        .transpose()?;
+    let limits = Limits::parse(
+        optional_allowance("CONNECT_RELAY_MIB")?,
+        optional_allowance("CONNECT_SYNC_MIB")?,
+        allowance("CONNECT_RELAY_TOTAL_MIB", 102400)?,
+        allowance("CONNECT_SYNC_TOTAL_MIB", 51200)?,
+        tiers_json.as_deref(),
+    )?;
+    let max_live_blocks = limits.max_sync_live_blocks();
+    let max_devices = limits.max_devices();
+    let max_commit_body = (2 * MIB).max(
+        MIB.saturating_add(max_live_blocks.saturating_mul(48))
+            .saturating_add(max_devices.saturating_mul(1024)),
+    );
+    let max_json_tokens = 4096usize.max(
+        max_live_blocks
+            .saturating_add(max_devices.saturating_mul(8))
+            .saturating_add(1024),
+    );
     let dir = PathBuf::from(option("CONNECT_DATA_DIR").unwrap_or_else(|| "data".into()));
     let mut folder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -202,7 +232,15 @@ async fn start(
     let assets = assets::Assets::load(portal.as_deref(), &origin, &issuer, &config)?;
     let directory = Directory::spawn(state, &path)
         .map_err(|_| io::Error::other("Cannot start directory workers"))?;
-    let app = http::App::new(origin.clone(), proxy, clerk, directory.clone(), assets);
+    let app = http::App::new(
+        origin.clone(),
+        proxy,
+        clerk,
+        directory.clone(),
+        assets,
+        max_commit_body,
+        max_json_tokens,
+    );
     #[cfg(test)]
     println!("READY {origin}");
     #[cfg(not(test))]

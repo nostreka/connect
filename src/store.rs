@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::error::{Error, Result, ensure};
+use crate::quota::Tier;
 use crate::{digest, now, valid_id};
 
 const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
@@ -16,7 +17,6 @@ const RAW_SNAPSHOT_LIMIT: usize = 12 * 1024 * 1024;
 const MIN_RAW_SNAPSHOT: usize = 30;
 const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
 const SERVICES: &[&str] = &["host", "tet", "tools"];
-const MAX_DEVICES: i64 = 32;
 const LINK_TTL_MS: i64 = 10 * 60 * 1000;
 const TEMPORARY_TTL_MS: i64 = 30 * 60 * 1000;
 
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS routes (
   id TEXT PRIMARY KEY, host TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
   device TEXT NOT NULL, service TEXT NOT NULL, issuer TEXT NOT NULL,
   hostAuth TEXT, deviceAuth TEXT, hostBox TEXT, deviceBox TEXT,
-  pending INTEGER NOT NULL DEFAULT 0
+  pending INTEGER NOT NULL DEFAULT 0, temporaryUntil INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS unique_service ON routes(host,device,service)
   WHERE service!='guidance';
@@ -343,6 +343,7 @@ pub fn delete_account(path: &Path, origin: &str, external: &str) -> Result<()> {
     tx.execute("DELETE FROM identities WHERE account=?", [&account])?;
     tx.execute("DELETE FROM vaults WHERE account=?", [&account])?;
     tx.execute("DELETE FROM egress WHERE account=?", [&account])?;
+    tx.execute("DELETE FROM account_tiers WHERE account=?", [&account])?;
     let accounts = tx.execute("DELETE FROM accounts WHERE id=?", [&account])?;
     ensure(accounts + devices > 0, 404)?;
     tx.commit()?;
@@ -422,9 +423,18 @@ impl Store {
         if !fields.contains("temporaryUntil") {
             db.execute_batch("ALTER TABLE devices ADD COLUMN temporaryUntil INTEGER")?;
         }
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('routes') WHERE name='temporaryUntil')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute_batch("ALTER TABLE routes ADD COLUMN temporaryUntil INTEGER")?;
+        }
         db.execute_batch(
             "CREATE INDEX IF NOT EXISTS temporary ON devices(temporaryUntil)
-            WHERE temporaryUntil IS NOT NULL",
+            WHERE temporaryUntil IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS temporary_routes ON routes(temporaryUntil)
+            WHERE temporaryUntil IS NOT NULL AND pending=0",
         )?;
         db.execute("DELETE FROM devices WHERE temporaryUntil<=?", [now()])?;
         if fields.contains("web") {
@@ -644,11 +654,17 @@ impl Store {
         })
     }
 
-    pub fn identify(&mut self, id: &str, account: &str) -> Result<()> {
-        self.identify_at(id, account, now())
+    pub fn identify(&mut self, id: &str, account: &str, max_devices: i64) -> Result<()> {
+        self.identify_at(id, account, max_devices, now())
     }
 
-    fn identify_at(&mut self, id: &str, account: &str, now_ms: i64) -> Result<()> {
+    fn identify_at(
+        &mut self,
+        id: &str,
+        account: &str,
+        max_devices: i64,
+        now_ms: i64,
+    ) -> Result<()> {
         ensure(valid_id(id) && valid_id(account), 400)?;
         self.check_allowed(account)?;
         let in_tx = !self.db.is_autocommit();
@@ -665,7 +681,7 @@ impl Store {
                     "SELECT COUNT(*) FROM devices WHERE account = ?1 AND (expires IS NULL OR expires > ?2)",
                 )?
                 .query_row(params![account, now_ms], |row| row.get(0))?;
-            ensure(active < MAX_DEVICES, 429)?;
+            ensure(active < max_devices, 429)?;
             this.db
                 .prepare_cached("UPDATE devices SET account = ?1 WHERE id = ?2")?
                 .execute(params![account, id])?;
@@ -692,9 +708,19 @@ impl Store {
         let mut stmt = self
             .db
             .prepare_cached("DELETE FROM devices WHERE temporaryUntil<=? RETURNING account")?;
-        Ok(stmt
+        let mut accounts: HashSet<String> = stmt
             .query_map([time], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+            .collect::<rusqlite::Result<_>>()?;
+        // A tab's editing key is ephemeral, even on a remembered browser.
+        let mut edits = self.db.prepare_cached(
+            "UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, hostBox=NULL, deviceBox=NULL
+             WHERE temporaryUntil<=? AND pending=0
+             RETURNING (SELECT account FROM devices WHERE id=host)",
+        )?;
+        for account in edits.query_map([time], |row| row.get(0))? {
+            accounts.insert(account?);
+        }
+        Ok(accounts)
     }
 
     // Called on the writer inside the same transaction that stops forwarding.
@@ -782,7 +808,8 @@ impl Store {
                 "SELECT r.hostAuth, r.deviceAuth FROM routes r JOIN devices h ON h.id=r.host \
                  JOIN devices d ON d.id=r.device \
                  WHERE r.id=?1 AND r.pending=0 AND (?2 IS NULL OR h.account=?2) \
-                 AND (d.temporaryUntil IS NULL OR d.temporaryUntil>?3)",
+                 AND (d.temporaryUntil IS NULL OR d.temporaryUntil>?3) \
+                 AND (r.temporaryUntil IS NULL OR r.temporaryUntil>?3)",
             )?
             .query_row(params![id, self.allowed.as_deref(), now()], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -877,9 +904,9 @@ impl Store {
         }
     }
 
-    pub fn dispatch(&mut self, d: &Value, action: &str, body: &Value) -> Result<Value> {
+    pub fn dispatch(&mut self, d: &Value, action: &str, body: &Value, tier: Tier) -> Result<Value> {
         let in_tx = !self.db.is_autocommit();
-        self.dispatch_inner(d, action, body, now(), in_tx)
+        self.dispatch_inner(d, action, body, tier, now(), in_tx)
     }
 
     pub fn dispatch_in_transaction(
@@ -887,8 +914,9 @@ impl Store {
         d: &Value,
         action: &str,
         body: &Value,
+        tier: Tier,
     ) -> Result<Value> {
-        self.dispatch_inner(d, action, body, now(), true)
+        self.dispatch_inner(d, action, body, tier, now(), true)
     }
 
     fn dispatch_inner(
@@ -896,6 +924,7 @@ impl Store {
         d: &Value,
         action: &str,
         body: &Value,
+        tier: Tier,
         now_ms: i64,
         in_tx: bool,
     ) -> Result<Value> {
@@ -921,7 +950,7 @@ impl Store {
 
         match action {
             "approve" => {
-                self.approve(&ctx, account, body, now_ms, in_tx)?;
+                self.approve(&ctx, account, body, tier, now_ms, in_tx)?;
                 Ok(Value::Null)
             }
             "remove" => {
@@ -929,7 +958,9 @@ impl Store {
                 Ok(Value::Null)
             }
             "grant" => {
-                self.run_tx(in_tx, |this| this.add_route_inner(&ctx, account, body))?;
+                self.run_tx(in_tx, |this| {
+                    this.add_route_inner(&ctx, account, body, tier.guidance_routes)
+                })?;
                 Ok(Value::Null)
             }
             "revoke" | "retire" => {
@@ -973,7 +1004,8 @@ impl Store {
                                  hostBox=NULL, deviceBox=NULL WHERE id=?1 OR (
                                    service='guidance' AND host=?2 AND device=?3 AND EXISTS (
                                      SELECT 1 FROM routes t JOIN devices d ON d.id=t.device
-                                     WHERE t.id=?1 AND t.service='tet' AND d.temporaryUntil IS NOT NULL
+                                     WHERE t.id=?1 AND t.service='tet' AND
+                                       (d.temporaryUntil IS NOT NULL OR routes.temporaryUntil IS NOT NULL)
                                    ))",
                             )?
                             .execute(params![&route.id, &route.host, &route.device])?;
@@ -1171,7 +1203,13 @@ impl Store {
         })
     }
 
-    fn add_route_inner(&mut self, ctx: &DeviceCtx<'_>, account: &str, r: &Value) -> Result<()> {
+    fn add_route_inner(
+        &mut self,
+        ctx: &DeviceCtx<'_>,
+        account: &str,
+        r: &Value,
+        max_guidance_routes: i64,
+    ) -> Result<()> {
         let ro = r.as_object().ok_or(Error(400))?;
         ensure(
             ctx.manager
@@ -1228,7 +1266,8 @@ impl Store {
             self.db
                 .prepare_cached(&format!(
                     "SELECT {DEVICE_COLUMNS} FROM devices WHERE id=?1 AND blocked=0
-                     AND temporaryUntil>?2 AND approvedBy=?3 AND operator=0 AND EXISTS (
+                     AND (temporaryUntil IS NULL OR temporaryUntil>?2) AND approvedBy=?3
+                     AND operator=0 AND manager=0 AND keyBox IS NULL AND EXISTS (
                        SELECT 1 FROM routes WHERE id=?4 AND host=?5 AND device=?1
                        AND issuer=?3 AND service='tet' AND pending=0
                      )"
@@ -1263,7 +1302,7 @@ impl Store {
                 [account],
                 |r| r.get(0),
             )?;
-            ensure(count < 128, 429)?;
+            ensure(count < max_guidance_routes, 429)?;
             if client.operator != 0 {
                 let offers: Vec<String> = serde_json::from_str(&client.services)?;
                 ensure(
@@ -1306,8 +1345,8 @@ impl Store {
         let changes = self
             .db
             .prepare_cached(
-                "INSERT OR IGNORE INTO routes(id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT OR IGNORE INTO routes(id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox,temporaryUntil) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             )?
             .execute(params![
                 id,
@@ -1319,6 +1358,7 @@ impl Store {
                 device_auth,
                 host_box,
                 device_box,
+                ro.contains_key("tetRouteId").then(|| now() + TEMPORARY_TTL_MS),
             ])?;
         ensure(changes > 0, 409)?;
         Ok(())
@@ -1329,6 +1369,7 @@ impl Store {
         ctx: &DeviceCtx<'_>,
         account: &str,
         body: &Value,
+        tier: Tier,
         now_ms: i64,
         in_tx: bool,
     ) -> Result<()> {
@@ -1342,7 +1383,10 @@ impl Store {
         let routes: &[Value] = match obj.get("routes") {
             None => &[],
             Some(Value::Array(items)) => {
-                ensure(items.len() <= (MAX_DEVICES as usize) * 3, 400)?;
+                ensure(
+                    items.len() <= (tier.devices as usize).saturating_mul(3),
+                    400,
+                )?;
                 items.as_slice()
             }
             Some(_) => return Err(Error(400)),
@@ -1419,7 +1463,7 @@ impl Store {
                     .execute(params![ctx.id, i64::from(manager), id])?;
             }
             for route in routes {
-                this.add_route_inner(ctx, account, route)?;
+                this.add_route_inner(ctx, account, route, tier.guidance_routes)?;
             }
             if temporary {
                 this.db.execute(

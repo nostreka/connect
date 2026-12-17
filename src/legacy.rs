@@ -64,11 +64,13 @@ impl State {
         let grant = self.authorize(&hello.id, &hello.token, hello.with_tet.as_deref())?;
         let is_host = grant.side == "host";
         ensure(is_host || hello.with_tet.is_none(), 403)?;
-        let room = self.room(&grant.account);
+        let room = self.room(&grant.account)?;
         ensure(!room.channels.values().any(|c| c.route == hello.id), 409)?;
         ensure(
-            room.opens.take(1, 24, 96)
-                && (room.legacy.len() < 512 || room.legacy.contains_key(&hello.id)),
+            room.opens
+                .take(1, room.tier.opens_rate, room.tier.opens_burst)
+                && (room.legacy.len() < room.tier.legacy_pairs
+                    || room.legacy.contains_key(&hello.id)),
             429,
         )?;
         let pair = room.legacy.entry(hello.id.clone()).or_insert_with(|| Pair {

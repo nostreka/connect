@@ -61,13 +61,15 @@ fn link_identified(store: &mut Store, account: &str, opts: Value, now_ms: i64) -
     }
     let linked = store.link_at(&auth, &body, now_ms).unwrap();
     let id = linked["id"].as_str().unwrap().to_owned();
-    store.identify_at(&id, &digest(account), now_ms).unwrap();
+    store
+        .identify_at(&id, &digest(account), Tier::default().devices, now_ms)
+        .unwrap();
     Dev { id, auth }
 }
 
 fn call(store: &mut Store, dev: &Dev, action: &str, body: Value) -> Result<Value> {
     let d = store.device(&dev.auth)?;
-    store.dispatch(&d, action, &body)
+    store.dispatch(&d, action, &body, Tier::default())
 }
 
 fn make_route(host: &str, device: &str, service: &str) -> Value {
@@ -716,14 +718,28 @@ fn restrictions_ended_sessions_binary_snapshots_and_outer_tx() {
             .as_str()
             .unwrap()
             .to_owned();
-        assert_eq!(store.identify_at(&id, &other, t).unwrap_err().0, 403);
+        let default_tier = Tier::default();
+        assert_eq!(
+            store
+                .identify_at(&id, &other, default_tier.devices, t)
+                .unwrap_err()
+                .0,
+            403
+        );
 
-        store.identify_at(&id, &allowed, t).unwrap();
+        store
+            .identify_at(&id, &allowed, default_tier.devices, t)
+            .unwrap();
         let d = store.device(&auth).unwrap();
         let init_raw = vec![0xABu8; 64];
         let init_b64 = URL_SAFE_NO_PAD.encode(&init_raw);
         store
-            .dispatch(&d, "start", &json!({ "key": opaque(64), "box": init_b64 }))
+            .dispatch(
+                &d,
+                "start",
+                &json!({ "key": opaque(64), "box": init_b64 }),
+                default_tier,
+            )
             .unwrap();
         let d = store.device(&auth).unwrap();
 
@@ -742,7 +758,7 @@ fn restrictions_ended_sessions_binary_snapshots_and_outer_tx() {
             (2, 1, payload.clone())
         );
         let json_read = store
-            .dispatch(&d, "read", &json!({ "revision": 0 }))
+            .dispatch(&d, "read", &json!({ "revision": 0 }), default_tier)
             .unwrap();
         assert_eq!(json_read["revision"], 2);
         assert_eq!(json_read["box"], URL_SAFE_NO_PAD.encode(&payload));
@@ -752,14 +768,24 @@ fn restrictions_ended_sessions_binary_snapshots_and_outer_tx() {
         let next_box = opaque(64);
         assert_eq!(
             store
-                .dispatch_in_transaction(&d, "write", &json!({ "revision": 2, "box": next_box }))
+                .dispatch_in_transaction(
+                    &d,
+                    "write",
+                    &json!({ "revision": 2, "box": next_box }),
+                    default_tier,
+                )
                 .unwrap(),
             Value::Null
         );
         // Savepoint error inside outer transaction does not abort the outer transaction.
         assert_eq!(
             store
-                .dispatch_in_transaction(&d, "write", &json!({ "revision": 2, "box": next_box }))
+                .dispatch_in_transaction(
+                    &d,
+                    "write",
+                    &json!({ "revision": 2, "box": next_box }),
+                    default_tier,
+                )
                 .unwrap_err()
                 .0,
             409
@@ -770,7 +796,12 @@ fn restrictions_ended_sessions_binary_snapshots_and_outer_tx() {
         // Outer commit persists dispatch_in_transaction mutation.
         store.db.execute_batch("BEGIN IMMEDIATE").unwrap();
         store
-            .dispatch_in_transaction(&d, "write", &json!({ "revision": 2, "box": next_box }))
+            .dispatch_in_transaction(
+                &d,
+                "write",
+                &json!({ "revision": 2, "box": next_box }),
+                default_tier,
+            )
             .unwrap();
         store.db.execute_batch("COMMIT").unwrap();
         assert_eq!(store.read_binary(&d, 0).unwrap().unwrap().0, 3);
@@ -801,6 +832,7 @@ fn restrictions_ended_sessions_binary_snapshots_and_outer_tx() {
 fn removal_invariants_cancel_and_device_cap() {
     let mut store = Store::open(Path::new(":memory:"), None).unwrap();
     let account = digest("one");
+    let tier = Tier::default();
 
     // Sign-in -> first -> connected status transitions via public link/identify wrappers.
     let auth_a = opaque(32);
@@ -811,13 +843,13 @@ fn removal_invariants_cancel_and_device_cap() {
         .to_owned();
     let d_a = store.device(&auth_a).unwrap();
     assert_eq!(
-        store.dispatch(&d_a, "status", &json!({})).unwrap(),
+        store.dispatch(&d_a, "status", &json!({}), tier).unwrap(),
         json!({ "status": "sign-in" })
     );
-    store.identify(&id_a, &account).unwrap();
+    store.identify(&id_a, &account, tier.devices).unwrap();
     let d_a = store.device(&auth_a).unwrap();
     assert_eq!(
-        store.dispatch(&d_a, "status", &json!({})).unwrap(),
+        store.dispatch(&d_a, "status", &json!({}), tier).unwrap(),
         json!({ "status": "first" })
     );
 
@@ -828,7 +860,8 @@ fn removal_invariants_cancel_and_device_cap() {
             .dispatch(
                 &d_a,
                 "start",
-                &json!({ "key": opaque(64), "box": bad_snapshot })
+                &json!({ "key": opaque(64), "box": bad_snapshot }),
+                tier,
             )
             .unwrap_err()
             .0,
@@ -840,12 +873,16 @@ fn removal_invariants_cancel_and_device_cap() {
             &d_a,
             "start",
             &json!({ "key": opaque(64), "box": opaque(32) }),
+            tier,
         )
         .unwrap();
     // Connected device cannot cancel (409) or remove itself as last manager (409).
     let d_a = store.device(&auth_a).unwrap();
     assert_eq!(
-        store.dispatch(&d_a, "cancel", &json!({})).unwrap_err().0,
+        store
+            .dispatch(&d_a, "cancel", &json!({}), tier)
+            .unwrap_err()
+            .0,
         409
     );
     assert_eq!(
@@ -853,7 +890,8 @@ fn removal_invariants_cancel_and_device_cap() {
             .dispatch(
                 &d_a,
                 "remove",
-                &json!({ "id": id_a, "revision": 1, "box": opaque(32), "keys": [] })
+                &json!({ "id": id_a, "revision": 1, "box": opaque(32), "keys": [] }),
+                tier,
             )
             .unwrap_err()
             .0,
@@ -868,9 +906,11 @@ fn removal_invariants_cancel_and_device_cap() {
         .as_str()
         .unwrap()
         .to_owned();
-    store.identify(&id_cancel, &account).unwrap();
+    store.identify(&id_cancel, &account, tier.devices).unwrap();
     let d_cancel = store.device(&auth_cancel).unwrap();
-    store.dispatch(&d_cancel, "cancel", &json!({})).unwrap();
+    store
+        .dispatch(&d_cancel, "cancel", &json!({}), tier)
+        .unwrap();
     assert_eq!(store.device(&auth_cancel).unwrap_err().0, 401);
 
     // Add a second manager WITHOUT sidebar and verify last sidebar reader cannot be removed (409).
@@ -881,10 +921,15 @@ fn removal_invariants_cancel_and_device_cap() {
         .as_str()
         .unwrap()
         .to_owned();
-    store.identify(&id_b, &account).unwrap();
+    store.identify(&id_b, &account, tier.devices).unwrap();
     let d_a = store.device(&auth_a).unwrap();
     store
-        .dispatch(&d_a, "approve", &json!({ "id": id_b, "manager": true }))
+        .dispatch(
+            &d_a,
+            "approve",
+            &json!({ "id": id_b, "manager": true }),
+            tier,
+        )
         .unwrap();
     let d_a = store.device(&auth_a).unwrap();
     assert_eq!(
@@ -892,7 +937,8 @@ fn removal_invariants_cancel_and_device_cap() {
             .dispatch(
                 &d_a,
                 "remove",
-                &json!({ "id": id_a, "revision": 1, "box": opaque(32), "keys": [] })
+                &json!({ "id": id_a, "revision": 1, "box": opaque(32), "keys": [] }),
+                tier,
             )
             .unwrap_err()
             .0,
@@ -910,19 +956,20 @@ fn removal_invariants_cancel_and_device_cap() {
         .as_str()
         .unwrap()
         .to_owned();
-    store.identify(&id_op, &account).unwrap();
+    store.identify(&id_op, &account, tier.devices).unwrap();
     let d_b = store.device(&auth_b).unwrap();
     store
         .dispatch(
             &d_b,
             "approve",
             &json!({ "id": id_op, "trustOperator": true }),
+            tier,
         )
         .unwrap();
 
     // Operator sees only itself and its approver in status().devices.
     let d_op = store.device(&auth_op).unwrap();
-    let op_devices = store.dispatch(&d_op, "status", &json!({})).unwrap()["devices"]
+    let op_devices = store.dispatch(&d_op, "status", &json!({}), tier).unwrap()["devices"]
         .as_array()
         .unwrap()
         .clone();
@@ -936,18 +983,21 @@ fn removal_invariants_cancel_and_device_cap() {
         .as_str()
         .unwrap()
         .to_owned();
-    store.identify(&id_plain, &account).unwrap();
+    store.identify(&id_plain, &account, tier.devices).unwrap();
     store
         .dispatch(
             &d_b,
             "approve",
             &json!({ "id": id_plain, "routes": [make_route(&id_op, &id_plain, "host")] }),
+            tier,
         )
         .unwrap();
     let d_plain = store.device(&auth_plain).unwrap();
     // Plain non-manager sees only itself in status().devices.
     assert_eq!(
-        store.dispatch(&d_plain, "status", &json!({})).unwrap()["devices"]
+        store
+            .dispatch(&d_plain, "status", &json!({}), tier)
+            .unwrap()["devices"]
             .as_array()
             .unwrap()
             .len(),
@@ -955,31 +1005,31 @@ fn removal_invariants_cancel_and_device_cap() {
     );
     assert_eq!(
         store
-            .dispatch(&d_plain, "remove", &json!({ "id": id_a }))
+            .dispatch(&d_plain, "remove", &json!({ "id": id_a }), tier)
             .unwrap_err()
             .0,
         403
     );
     store
-        .dispatch(&d_plain, "remove", &json!({ "id": id_plain }))
+        .dispatch(&d_plain, "remove", &json!({ "id": id_plain }), tier)
         .unwrap();
     assert_eq!(store.device(&auth_plain).unwrap_err().0, 401);
 
     // Removing Manager B also removes the approved operator.
     store
-        .dispatch(&d_a, "remove", &json!({ "id": id_b }))
+        .dispatch(&d_a, "remove", &json!({ "id": id_b }), tier)
         .unwrap();
     assert_eq!(store.device(&auth_op).unwrap_err().0, 401);
 
     // Only Manager A remains.
-    for _ in 1..MAX_DEVICES {
+    for _ in 1..tier.devices {
         let id = store
             .link(&opaque(32), &json!({ "publicKey": gen_public_key() }))
             .unwrap()["id"]
             .as_str()
             .unwrap()
             .to_owned();
-        store.identify(&id, &account).unwrap();
+        store.identify(&id, &account, tier.devices).unwrap();
     }
     let overflow_id = store
         .link(&opaque(32), &json!({ "publicKey": gen_public_key() }))
@@ -987,7 +1037,17 @@ fn removal_invariants_cancel_and_device_cap() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(store.identify(&overflow_id, &account).unwrap_err().0, 429);
+    assert_eq!(
+        store
+            .identify(&overflow_id, &account, tier.devices)
+            .unwrap_err()
+            .0,
+        429
+    );
+    // A higher tier device cap immediately admits the extra device.
+    store
+        .identify(&overflow_id, &account, tier.devices + 1)
+        .unwrap();
 }
 
 // A second signup or a fresh session after losing every manager cannot claim an existing vault.

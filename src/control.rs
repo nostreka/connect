@@ -13,7 +13,7 @@ use crate::{
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -42,11 +42,11 @@ pub struct Tickets {
 }
 
 impl Tickets {
-    fn issue(&mut self, account: &str, device: &str, kind: Kind) -> Result<String> {
+    fn issue(&mut self, account: &str, device: &str, kind: Kind, limit: usize) -> Result<String> {
         self.expire(now());
         ensure(self.expiry.len() < 32_768, 429)?;
         let count = self.counts.entry(account.to_owned()).or_default();
-        ensure(*count < 128, 429)?;
+        ensure(*count < limit, 429)?;
         *count += 1;
         let token = random();
         let hash = digest(&token);
@@ -91,6 +91,9 @@ pub struct Endpoint {
     relay: Option<Port>,
     subscriptions: HashMap<String, (String, String)>,
     watched: Vec<String>,
+    // One of several tabs of a remembered web recipient. Tabs never replace
+    // each other and may hold their own channels on the same grant.
+    web: bool,
 }
 
 impl Endpoint {
@@ -150,7 +153,10 @@ fn channel(v: &Value) -> Result<u32> {
 
 impl State {
     pub fn attach(&mut self, account: &str, device: &str, auth: String) -> Result<Reply> {
-        let ticket = self.tickets.issue(account, device, Kind::Device(auth))?;
+        let limit = self.tier(account)?.tickets;
+        let ticket = self
+            .tickets
+            .issue(account, device, Kind::Device(auth), limit)?;
         Ok(Reply::Json(
             json!({"wire":2,"ticket":ticket,"instance":self.instance,
             "relay":format!("{}/v2/relay",self.origin.replacen("http","ws",1))}),
@@ -168,7 +174,7 @@ impl State {
             .store
             .db
             .prepare_cached(
-                "SELECT h.account,r.host,r.device,r.service,d.temporaryUntil
+                "SELECT h.account,r.host,r.device,r.service,coalesce(d.temporaryUntil,r.temporaryUntil)
              FROM routes r JOIN devices h ON h.id=r.host JOIN devices d ON d.id=r.device WHERE r.id=?",
             )?
             .query_row([id], |r| {
@@ -202,7 +208,11 @@ impl State {
         } else {
             Vec::new()
         };
-        let operator = match ticket.kind {
+        let web = match first.get("web") {
+            Some(flag) => flag.as_bool().ok_or(Error(400))?,
+            None => false,
+        };
+        let (operator, web) = match ticket.kind {
             Kind::Device(auth) => {
                 let d = self.device(&auth)?;
                 ensure(
@@ -218,7 +228,20 @@ impl State {
                         403,
                     )?;
                 }
-                d["operator"] == 1
+                // The hello only asks for tabs. The directory grants them to a
+                // remembered plain recipient: never an operator (route hosts are
+                // operators), manager, sidebar or temporary tab.
+                let web = web
+                    && services.is_empty()
+                    && d["operator"] == 0
+                    && d["manager"] == 0
+                    && d["keyBox"].is_null()
+                    && self.store.db.query_row(
+                        "SELECT temporaryUntil IS NULL FROM devices WHERE id=?",
+                        [&device],
+                        |r| r.get(0),
+                    )?;
+                (d["operator"] == 1, web)
             }
             Kind::Relay(owner) => {
                 let room = self.rooms.get_mut(&account).ok_or(Error(410))?;
@@ -245,7 +268,7 @@ impl State {
         // must never leave a registered operator without a socket owner.
         let hosting = !services.is_empty();
         let waiting = self
-            .room(&account)
+            .room(&account)?
             .legacy
             .iter()
             .filter(|(_, pair)| pair.waits())
@@ -268,12 +291,13 @@ impl State {
                 }
             }
         }
-        let room = self.room(&account);
+        let room = self.room(&account)?;
         let duplicate = room
             .clients
             .iter()
             .filter(|(_, ep)| {
                 ep.device == device
+                    && !(web && ep.web)
                     && ((services.is_empty() && ep.services.is_empty())
                         || ep.services.iter().any(|s| services.contains(s)))
             })
@@ -282,7 +306,17 @@ impl State {
         for id in duplicate {
             room.disconnect(id, 4000);
         }
-        ensure(room.clients.len() < 128, 429)?;
+        // Tabs of one recipient must leave room for the account's hosts.
+        ensure(
+            room.clients.len() < room.tier.control_clients
+                && room
+                    .clients
+                    .values()
+                    .filter(|ep| ep.device == device)
+                    .count()
+                    < 16,
+            429,
+        )?;
         let id = out.id;
         room.clients.insert(
             id,
@@ -293,6 +327,7 @@ impl State {
                 relay: None,
                 subscriptions: HashMap::new(),
                 watched: Vec::new(),
+                web,
             },
         );
         if hosting {
@@ -317,8 +352,11 @@ impl State {
         if kind == "signal" {
             let room = self.rooms.get_mut(account).ok_or(Error(410))?;
             ensure(
-                room.signals
-                    .take(string(v, "data")?.len() + 64, 128 * 1024, 512 * 1024),
+                room.signals.take(
+                    string(v, "data")?.len() + 64,
+                    room.tier.signals_rate,
+                    room.tier.signals_burst,
+                ),
                 429,
             )?;
         }
@@ -327,12 +365,14 @@ impl State {
         ensure(ep.out.open(), 403)?;
         match kind {
             "ticket" => {
-                let token = self.tickets.issue(account, &ep.device, Kind::Relay(id))?;
+                let token =
+                    self.tickets
+                        .issue(account, &ep.device, Kind::Relay(id), room.tier.tickets)?;
                 ep.out.event(json!({"type":"ticket","ticket":token}));
             }
             "subscribe" => {
                 let ids = v["ids"].as_array().ok_or(Error(400))?;
-                ensure(ids.len() <= 96, 400)?;
+                ensure(ids.len() <= room.tier.channels_per_device, 400)?;
                 let mut subscriptions = HashMap::new();
                 for key in ids {
                     let route = key.as_str().filter(|s| valid_id(s)).ok_or(Error(400))?;
@@ -417,7 +457,7 @@ impl State {
                 let challenge = string(v, "challenge")?;
                 ensure(!challenge.is_empty() && challenge.len() <= 64, 400)?;
                 let requested = v["channels"].as_array().ok_or(Error(400))?;
-                ensure(requested.len() <= 512, 400)?;
+                ensure(requested.len() <= room.tier.channels, 400)?;
                 let mut granted = Vec::new();
                 for n in requested {
                     let Some(key) = n.as_u64().and_then(|v| u32::try_from(v).ok()) else {
@@ -513,13 +553,25 @@ impl Room {
                 .event(json!({"type":"refused","id":route,"request":nonce,"reason":reason}));
             Ok(())
         };
-        if let Some((key, c)) = self.channels.iter().find(|(_, c)| c.route == route) {
-            if c.device == id && c.nonce == nonce {
+        if let Some((key, c)) = self
+            .channels
+            .iter()
+            .find(|(_, c)| c.route == route && c.device == id)
+        {
+            if c.nonce == nonce {
                 client
                     .out
                     .event(json!({"type":"pending","id":route,"request":nonce,"channel":key}));
                 return Ok(());
             }
+            return refuse("busy");
+        }
+        // Other tabs of the same recipient keep their own channels on this grant.
+        if self
+            .channels
+            .values()
+            .any(|c| c.route == route && !(client.web && self.clients[&c.device].web))
+        {
             return refuse("busy");
         }
         let Some((&host, operator)) = self
@@ -536,9 +588,16 @@ impl Room {
         if self.legacy.contains_key(route) {
             return refuse("busy");
         }
-        if self.channels.len() >= 512
-            || self.channels.values().filter(|c| c.device == id).count() >= 96
-            || !self.opens.take(1, 24, 96)
+        if self.channels.len() >= self.tier.channels
+            || self
+                .channels
+                .values()
+                .filter(|c| self.clients[&c.device].device == client.device)
+                .count()
+                >= self.tier.channels_per_device
+            || !self
+                .opens
+                .take(1, self.tier.opens_rate, self.tier.opens_burst)
         {
             return refuse("overloaded");
         }
@@ -685,12 +744,13 @@ impl Room {
             ep.subscriptions.remove(route);
         }
         self.update_watches();
-        if let Some(key) = self
+        let keys = self
             .channels
             .iter()
-            .find(|(_, c)| c.route == route)
+            .filter(|(_, c)| c.route == route)
             .map(|(&k, _)| k)
-        {
+            .collect::<Vec<_>>();
+        for key in keys {
             self.end_channel(key, code);
         }
     }
@@ -753,12 +813,14 @@ impl Room {
             self.disconnect(id, 4003);
         }
         let mut retire = Vec::new();
-        for route in self
+        // Tabs share routes. Check each route once.
+        let routes = self
             .legacy
             .keys()
             .chain(self.channels.values().map(|c| &c.route))
             .chain(self.clients.values().flat_map(|ep| ep.subscriptions.keys()))
-        {
+            .collect::<HashSet<_>>();
+        for route in routes {
             if store.authorize(route, None, None)?.is_none() {
                 retire.push((route.clone(), 4003));
             } else if let Some(tet) = self.legacy.get(route).and_then(Pair::with_tet)

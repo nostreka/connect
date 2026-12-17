@@ -7,7 +7,7 @@ use crate::{
     error::{Error, Result, ensure},
     legacy::Pair,
     now,
-    quota::{self, Budget, Limits, Rate},
+    quota::{self, Budget, Limits, Rate, Tier},
     random,
     store::Store,
     sync,
@@ -133,7 +133,15 @@ impl Directory {
             let current = s.device(&req.auth)?;
             ensure(current == d, 409)?;
             let account = d["account"].as_str().ok_or(Error(403))?;
-            ensure(s.room(account).requests.take(1, 128, 256), 429)?;
+            let tier = {
+                let room = s.room(account)?;
+                ensure(
+                    room.requests
+                        .take(1, room.tier.requests_rate, room.tier.requests_burst),
+                    429,
+                )?;
+                room.tier
+            };
             let n = match &reply {
                 Reply::Binary(b) => b.len(),
                 Reply::Snapshot(b, _, _, _, _) => {
@@ -155,13 +163,13 @@ impl Directory {
                     )?;
                     ensure(req.body["revision"] == rev, 409)?;
                     if wait && req.body["wait"] == true {
-                        let room = s.room(account);
+                        let room = s.room(account)?;
                         return room.wait(&room.changes, 20_000);
                     }
                     return Ok(reply);
                 }
             };
-            quota::sync(&s.store.db, s.limits, account, n)?;
+            quota::sync(&s.store.db, &s.limits, tier, account, n)?;
             Ok(reply)
         })
         .await
@@ -175,7 +183,9 @@ impl Directory {
 fn download(store: &mut Store, req: &Request) -> Result<(Value, Reply)> {
     let d = store.device(&req.auth)?;
     let reply = if req.action == "sync/block" {
-        let sync::Reply::Binary(b) = sync::handle(store, &d, "block", &req.body, None)? else {
+        let sync::Reply::Binary(b) =
+            sync::handle(store, &d, "block", &req.body, None, Tier::default())?
+        else {
             return Err(Error(500));
         };
         Reply::Binary(b)
@@ -204,6 +214,7 @@ pub struct Room {
     pub channels: HashMap<u32, Channel>,
     pub legacy: HashMap<String, Pair>,
     pub budget: Arc<Budget>,
+    pub tier: Tier,
     pub opens: Rate,
     pub signals: Rate,
     requests: Rate,
@@ -216,7 +227,7 @@ fn version() -> String {
 }
 
 impl Room {
-    fn new(account: &str) -> Self {
+    fn new(account: &str, tier: Tier) -> Self {
         Self {
             status: watch::channel(version()).0,
             operators: watch::channel(version()).0,
@@ -224,11 +235,12 @@ impl Room {
             clients: HashMap::new(),
             channels: HashMap::new(),
             legacy: HashMap::new(),
-            budget: Arc::new(Budget::new(account)),
+            budget: Arc::new(Budget::new(account, tier)),
+            tier,
             last_seen: Instant::now(),
-            opens: Rate::new(96),
-            signals: Rate::new(512 * 1024),
-            requests: Rate::new(256),
+            opens: Rate::new(tier.opens_burst),
+            signals: Rate::new(tier.signals_burst),
+            requests: Rate::new(tier.requests_burst),
             next_channel: 1,
         }
     }
@@ -274,7 +286,7 @@ impl Room {
     fn wait(&self, changes: &watch::Sender<String>, ms: i64) -> Result<Reply> {
         // Control sockets share these feeds and have their own admission limit.
         // A storm of legacy polls must leave room for other accounts.
-        ensure(self.subscribers() < 256, 429)?;
+        ensure(self.subscribers() < self.tier.subscriptions, 429)?;
         Ok(Reply::Wait(changes.subscribe(), ms))
     }
 
@@ -366,13 +378,22 @@ impl State {
         })
     }
 
-    pub fn room(&mut self, account: &str) -> &mut Room {
-        let r = self
-            .rooms
-            .entry(account.to_owned())
-            .or_insert_with(|| Room::new(account));
+    pub fn tier(&self, account: &str) -> Result<Tier> {
+        if account.is_empty() {
+            return Ok(self.limits.default);
+        }
+        self.limits.resolve(&self.store.db, account)
+    }
+
+    pub fn room(&mut self, account: &str) -> Result<&mut Room> {
+        if !self.rooms.contains_key(account) {
+            let tier = self.tier(account)?;
+            self.rooms
+                .insert(account.to_owned(), Room::new(account, tier));
+        }
+        let r = self.rooms.get_mut(account).unwrap();
         r.last_seen = Instant::now();
-        r
+        Ok(r)
     }
 
     fn expire(&mut self) {
@@ -473,7 +494,12 @@ impl State {
         let fields = body.as_object().ok_or(Error(400))?;
         let action = request.action.as_str();
         if !matches!(action, "block" | "logout") {
-            ensure(self.room(account).requests.take(1, 128, 256), 429)?;
+            let room = self.room(account)?;
+            ensure(
+                room.requests
+                    .take(1, room.tier.requests_rate, room.tier.requests_burst),
+                429,
+            )?;
         }
         match action {
             "fleet" => {
@@ -493,7 +519,8 @@ impl State {
                 let target = body["id"].as_str().ok_or(Error(400))?;
                 ensure(fields.len() == 1 && crate::valid_id(target), 400)?;
                 if action == "identify" {
-                    self.store.identify(target, account)?;
+                    let tier = self.tier(account)?;
+                    self.store.identify(target, account, tier.devices)?;
                 } else {
                     self.access(|s| {
                         s.store.block(account, target)?;
@@ -511,13 +538,14 @@ impl State {
         validate_wait(body)?;
         let account = d["account"].as_str().unwrap_or_default();
         if wait && d["expires"].is_null() && !account.is_empty() && body["wait"] == true {
-            let room = self.room(account);
+            let room = self.room(account)?;
             let status = room.directory(d["operator"] == 1);
             if body["version"] == *status.borrow() {
                 return room.wait(status, 20_000);
             }
         }
-        let mut result = self.store.dispatch(d, "status", body)?;
+        let tier = self.tier(account)?;
+        let mut result = self.store.dispatch(d, "status", body, tier)?;
         result["fleet"] = json!(1);
         result["wire"] = json!(2);
         result["instance"] = json!(self.instance);
@@ -527,7 +555,7 @@ impl State {
             if let Some(s) = &self.stun {
                 result["stun"] = json!(s);
             }
-            let room = self.room(account);
+            let room = self.room(account)?;
             room.routes(&mut result["routes"]);
             result["version"] = json!(*room.directory(d["operator"] == 1).borrow());
             let mut devices = result["devices"].take();
@@ -560,7 +588,9 @@ impl State {
         if account.is_empty() {
             return;
         }
-        let room = self.room(account);
+        let Some(room) = self.rooms.get_mut(account) else {
+            return;
+        };
         if matches!(action, "write" | "convert") {
             room.status.send_replace(version());
         } else {
@@ -586,12 +616,18 @@ impl State {
             && !matches!(action, "revoke" | "remove" | "retire")
             && !(action == "sync/commit" && body["op"] == "remove")
         {
-            ensure(self.room(account).requests.take(1, 128, 256), 429)?;
+            let room = self.room(account)?;
+            ensure(
+                room.requests
+                    .take(1, room.tier.requests_rate, room.tier.requests_burst),
+                429,
+            )?;
         }
+        let tier = self.tier(account)?;
         if action == "vault" {
             let value = self.store.vault(&d, body)?;
             if let Some(sealed) = value["box"].as_str() {
-                quota::sync(&self.store.db, self.limits, account, sealed.len())?;
+                quota::sync(&self.store.db, &self.limits, tier, account, sealed.len())?;
             }
             return Ok(Reply::Json(value));
         }
@@ -606,12 +642,12 @@ impl State {
         if let Some(op) = action.strip_prefix("sync/") {
             let reply = if op == "commit" && body["op"] == "remove" {
                 self.access(|s| {
-                    let reply = sync::handle(&mut s.store, &d, op, body, None)?;
+                    let reply = sync::handle(&mut s.store, &d, op, body, None, tier)?;
                     s.invalidate(account)?;
                     Ok(reply)
                 })?
             } else {
-                sync::handle(&mut self.store, &d, op, body, req.bytes.as_deref())?
+                sync::handle(&mut self.store, &d, op, body, req.bytes.as_deref(), tier)?
             };
             if op == "commit" {
                 self.changed(account, body["op"].as_str().ok_or(Error(400))?);
@@ -619,12 +655,12 @@ impl State {
             return match reply {
                 sync::Reply::Json(v) => {
                     if let Some(b) = v["box"].as_str() {
-                        quota::sync(&self.store.db, self.limits, account, b.len())?;
+                        quota::sync(&self.store.db, &self.limits, tier, account, b.len())?;
                     }
                     Ok(Reply::Json(v))
                 }
                 sync::Reply::Binary(b) => {
-                    quota::sync(&self.store.db, self.limits, account, b.len())?;
+                    quota::sync(&self.store.db, &self.limits, tier, account, b.len())?;
                     Ok(Reply::Binary(b))
                 }
             };
@@ -634,7 +670,7 @@ impl State {
                 && !account.is_empty()
                 && (d["manager"] == 1 || d["keyBox"].is_string())
             {
-                self.room(account).status.send_replace(version());
+                self.room(account)?.status.send_replace(version());
             }
             return self.status(&d, body, wait);
         }
@@ -649,7 +685,7 @@ impl State {
         }
         let value = if matches!(action, "remove" | "revoke" | "start") {
             self.access(|s| {
-                let result = s.store.dispatch_in_transaction(&d, action, body)?;
+                let result = s.store.dispatch_in_transaction(&d, action, body, tier)?;
                 if action == "start" {
                     s.store.db.execute(
                         "INSERT OR IGNORE INTO identities(external,account) VALUES(?1,?1)",
@@ -661,11 +697,11 @@ impl State {
                 Ok(result)
             })?
         } else {
-            self.store.dispatch(&d, action, body)?
+            self.store.dispatch(&d, action, body, tier)?
         };
         self.changed(account, action);
         if let Some(b) = value["box"].as_str() {
-            quota::sync(&self.store.db, self.limits, account, b.len())?;
+            quota::sync(&self.store.db, &self.limits, tier, account, b.len())?;
         }
         Ok(Reply::Json(value))
     }

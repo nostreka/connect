@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 
 const controls = ["installation", "identities", "ended_sessions", "devices", "vaults",
-  "routes", "sync_support", "sync_heads", "egress"];
+  "routes", "sync_support", "sync_heads", "egress", "account_tiers"];
 const digest = value => createHash("sha256").update(value).digest("hex");
 
 function check(db) {
@@ -86,6 +86,8 @@ function reconcile(path, state) {
     }
     // Use the ordinary device retirement trigger so sleeping operators still receive revocations.
     db.exec("DELETE FROM devices WHERE expires IS NOT NULL OR temporaryUntil IS NOT NULL");
+    db.exec(`UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, hostBox=NULL, deviceBox=NULL
+      WHERE temporaryUntil IS NOT NULL`);
     check(db);
     db.exec("COMMIT");
     if (db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get().busy) throw new Error("Checkpoint failed");
