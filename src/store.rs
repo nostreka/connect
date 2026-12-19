@@ -18,7 +18,7 @@ const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
 const RAW_SNAPSHOT_LIMIT: usize = 12 * 1024 * 1024;
 const MIN_RAW_SNAPSHOT: usize = 30;
 const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
-const SERVICES: &[&str] = &["host", "tet", "tools"];
+pub(crate) const SERVICES: &[&str] = &["host", "tet", "tools", "storage"];
 const LINK_TTL_MS: i64 = 10 * 60 * 1000;
 const TEMPORARY_TTL_MS: i64 = 30 * 60 * 1000;
 
@@ -1356,6 +1356,17 @@ impl Store {
                     && client_services.iter().any(|s| s == "tet"),
                 403,
             )?;
+        } else if service == "storage" {
+            if client.operator != 0 {
+                let client_services: Vec<String> = serde_json::from_str(&client.services)?;
+                ensure(
+                    client.approved_by.as_deref() == Some(ctx.id)
+                        && client_services
+                            .iter()
+                            .any(|s| matches!(s.as_str(), "tet" | "host" | "tools")),
+                    403,
+                )?;
+            }
         } else {
             ensure(client.operator == 0, 403)?;
         }
@@ -1411,7 +1422,7 @@ impl Store {
             None => &[],
             Some(Value::Array(items)) => {
                 ensure(
-                    items.len() <= (tier.devices as usize).saturating_mul(3),
+                    items.len() <= (tier.devices as usize).saturating_mul(SERVICES.len()),
                     400,
                 )?;
                 items.as_slice()
@@ -1425,9 +1436,9 @@ impl Store {
                     && !trust_operator
                     && !has_key
                     && !routes.is_empty()
-                    && routes
-                        .iter()
-                        .all(|r| r["service"] == "tet" || r["service"] == "host"),
+                    && routes.iter().all(|r| {
+                        matches!(r["service"].as_str(), Some("tet" | "host" | "storage"))
+                    }),
                 403,
             )?;
         }
