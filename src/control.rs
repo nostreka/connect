@@ -98,14 +98,18 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn serves(&self, device: &str, service: &str) -> bool {
-        // A Tet endpoint hosts both protocols. Each channel still needs
-        // its own distinct route, proof and encrypted service binding.
-        let endpoint = if service == "guidance" {
-            "tet"
-        } else {
-            service
-        };
-        self.device == device && self.services.iter().any(|s| s == endpoint) && self.out.open()
+        if self.device != device || !self.out.open() {
+            return false;
+        }
+        match service {
+            // A Tet endpoint hosts both protocols. Each channel still needs
+            // its own distinct route, proof and encrypted service binding.
+            "guidance" => self.services.iter().any(|s| s == "tet"),
+            // Host management targets any operator running Seszat (`host` or `tet`).
+            // Each channel still needs its own distinct route, proof and encrypted binding.
+            "manage" => self.services.iter().any(|s| s == "host" || s == "tet"),
+            _ => self.services.iter().any(|s| s == service),
+        }
     }
 }
 
@@ -549,7 +553,12 @@ impl Room {
 
     fn open(&mut self, id: u64, route: &str, nonce: &str, g: &Grant) -> Result<()> {
         let client = &self.clients[&id];
-        ensure(g.side == "device" && client.device == g.device, 403)?;
+        ensure(
+            g.side == "device"
+                && client.device == g.device
+                && (g.service != "manage" || !client.web),
+            403,
+        )?;
         let refuse = |reason: &str| {
             client
                 .out

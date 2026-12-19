@@ -1221,3 +1221,188 @@ fn storage_service_grants_for_clients_and_operators() -> Result<()> {
     );
     Ok(())
 }
+
+// Catches regressions in elevated host-management (`manage`) route grants, host eligibility, uniqueness, and rejection of temporary/operator/storage/cross-manager grants.
+#[test]
+fn manage_service_grants_and_boundaries() -> Result<()> {
+    let mut store = Store::open(Path::new(":memory:"), None)?;
+    let t = now();
+    let owner = link_identified(&mut store, "one", json!({}), t);
+    call(&mut store, &owner, "start", json!({}))?;
+    let other_mgr = link_identified(&mut store, "one", json!({}), t);
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({ "id": other_mgr.id, "manager": true }),
+    )?;
+
+    let worker = link_identified(
+        &mut store,
+        "one",
+        json!({ "operator": true, "services": ["host", "tools"] }),
+        t,
+    );
+    let home = link_identified(
+        &mut store,
+        "one",
+        json!({ "operator": true, "services": ["tet"] }),
+        t,
+    );
+    let storage = link_identified(
+        &mut store,
+        "one",
+        json!({ "operator": true, "services": ["storage"] }),
+        t,
+    );
+    for op in [&worker, &home, &storage] {
+        call(
+            &mut store,
+            &owner,
+            "approve",
+            json!({ "id": op.id, "trustOperator": true }),
+        )?;
+    }
+
+    let browser = link_identified(&mut store, "one", json!({}), t);
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({
+            "id": browser.id,
+            "routes": [
+                make_route(&worker.id, &browser.id, "host"),
+                make_route(&home.id, &browser.id, "tet"),
+            ]
+        }),
+    )?;
+    let other_client = link_identified(&mut store, "one", json!({}), t);
+    let other_op = link_identified(
+        &mut store,
+        "one",
+        json!({ "operator": true, "services": ["host"] }),
+        t,
+    );
+    call(
+        &mut store,
+        &other_mgr,
+        "approve",
+        json!({ "id": other_op.id, "trustOperator": true }),
+    )?;
+    call(
+        &mut store,
+        &other_mgr,
+        "approve",
+        json!({ "id": other_client.id, "routes": [make_route(&other_op.id, &other_client.id, "host")] }),
+    )?;
+
+    // Existing host/tet operators accept separate `manage` grants alongside `host`/`tet` without re-pairing or single-home conflicts.
+    let worker_manage = make_route(&worker.id, &browser.id, "manage");
+    let home_manage = make_route(&home.id, &browser.id, "manage");
+    let owner_manage = make_route(&worker.id, &owner.id, "manage");
+    call(&mut store, &owner, "grant", worker_manage.clone())?;
+    call(&mut store, &owner, "grant", home_manage)?;
+    call(&mut store, &owner, "grant", owner_manage)?;
+
+    // Duplicate (host, device, manage) conflicts with 409.
+    assert_eq!(
+        call(
+            &mut store,
+            &owner,
+            "grant",
+            make_route(&worker.id, &browser.id, "manage")
+        )
+        .unwrap_err()
+        .0,
+        409
+    );
+
+    // Reject storage-only hosts, operator recipients, temporary approvals, tetRouteId, non-managers, and recipients approved by another manager.
+    let temp = link_identified(&mut store, "one", json!({}), t);
+    assert_eq!(
+        call(
+            &mut store,
+            &owner,
+            "approve",
+            json!({
+                "id": temp.id,
+                "temporary": true,
+                "routes": [make_route(&worker.id, &temp.id, "manage")]
+            })
+        )
+        .unwrap_err()
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &mut store,
+            &owner,
+            "grant",
+            make_route(&storage.id, &browser.id, "manage")
+        )
+        .unwrap_err()
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &mut store,
+            &owner,
+            "grant",
+            make_route(&worker.id, &home.id, "manage")
+        )
+        .unwrap_err()
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &mut store,
+            &owner,
+            "grant",
+            make_route(&worker.id, &other_client.id, "manage")
+        )
+        .unwrap_err()
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &mut store,
+            &browser,
+            "grant",
+            make_route(&worker.id, &browser.id, "manage")
+        )
+        .unwrap_err()
+        .0,
+        400
+    );
+    let mut with_parent = make_route(&home.id, &browser.id, "manage");
+    with_parent["tetRouteId"] = json!(opaque(32));
+    assert_eq!(
+        call(&mut store, &owner, "grant", with_parent)
+            .unwrap_err()
+            .0,
+        400
+    );
+
+    // Revoking `manage` retires only the management route while preserving everyday `host` access.
+    call(
+        &mut store,
+        &owner,
+        "revoke",
+        json!({ "id": worker_manage["id"] }),
+    )?;
+    let status = call(&mut store, &browser, "status", json!({}))?;
+    let active_services: Vec<&str> = status["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["host"] == worker.id && r["pending"] == false)
+        .filter_map(|r| r["service"].as_str())
+        .collect();
+    assert_eq!(active_services, vec!["host"]);
+    Ok(())
+}

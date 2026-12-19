@@ -1227,3 +1227,53 @@ test("storage service supports storage-only and 4-service operators, hints and 1
   storageEp.send({ type: "lease", channels: [clientCh, homeCh], challenge: "storage-check" });
   assert.deepEqual((await storageEp.event("lease")).channels, [homeCh]);
 });
+
+// Catches regressions in v2 `manage` channel routing over existing host/tet operators, independent revocation, and rejection on web sockets and legacy relay.
+test("manage service opens over host/tet control sockets, revokes independently, and rejects web and legacy", { timeout: 15000 }, async t => {
+  const srv = await start(t);
+  const jwt = srv.token();
+  const owner = await linkDevice(srv, jwt);
+  assert.equal((await post(srv, "start", owner.token, {})).status, 204);
+  const worker = await linkDevice(srv, jwt, { operator: true, services: ["host", "tools"] });
+  const tetHome = await linkDevice(srv, jwt, { operator: true, services: ["tet"] });
+  for (const op of [worker, tetHome]) {
+    assert.equal((await post(srv, "approve", owner.token, { id: op.id, trustOperator: true })).status, 204);
+  }
+  const browser = await linkDevice(srv, jwt);
+  const hostRoute = makeGrant(worker.id, browser.id, "host");
+  const manageWorker = makeGrant(worker.id, browser.id, "manage");
+  const manageTet = makeGrant(tetHome.id, browser.id, "manage");
+  assert.equal((await post(srv, "approve", owner.token, {
+    id: browser.id,
+    routes: [hostRoute.grant, manageWorker.grant, manageTet.grant],
+  })).status, 204);
+
+  const workerEp = await control(t, srv, worker, ["host", "tools"]);
+  const tetEp = await control(t, srv, tetHome, ["tet"]);
+
+  const status = (await post(srv, "status", browser.token)).json;
+  for (const route of [hostRoute, manageWorker, manageTet]) {
+    const entry = status.routes.find(r => r.id === route.id);
+    assert.equal(entry?.mode, "control");
+  }
+
+  // Remembered web sockets and legacy /v1/relay cannot open a `manage` route.
+  const webEp = await control(t, srv, browser, [], { web: true });
+  webEp.send({ type: "open", wire: 2, id: manageWorker.id, token: manageWorker.b, nonce: opaque() });
+  assert.equal(await webEp.closed(), 4003);
+  assert.equal(await dialWs(t, srv.origin, { id: manageWorker.id, token: manageWorker.b, nonce: opaque() }).closed(), 4003);
+
+  const browserEp = await control(t, srv, browser);
+  const hostCh = await openChannel(browserEp, workerEp, hostRoute);
+  const manageWorkerCh = await openChannel(browserEp, workerEp, manageWorker);
+  const manageTetCh = await openChannel(browserEp, tetEp, manageTet);
+
+  // Revoking `manage` closes only the management channel; everyday `host` stays live.
+  assert.equal((await post(srv, "revoke", owner.token, { id: manageWorker.id })).status, 204);
+  assert.equal((await workerEp.event("closed")).channel, manageWorkerCh);
+  assert.equal((await browserEp.event("closed")).code, 4003);
+  workerEp.send({ type: "lease", channels: [hostCh, manageWorkerCh], challenge: "manage-check" });
+  assert.deepEqual((await workerEp.event("lease")).channels, [hostCh]);
+  tetEp.send({ type: "lease", channels: [manageTetCh], challenge: "manage-tet-check" });
+  assert.deepEqual((await tetEp.event("lease")).channels, [manageTetCh]);
+});
