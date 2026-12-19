@@ -1082,3 +1082,142 @@ fn vault_ownership_survives_account_reset() -> Result<()> {
     );
     Ok(())
 }
+
+// Catches regressions in first-class storage service grants across multiple storage hosts, clients, temporary tabs and operator peers.
+#[test]
+fn storage_service_grants_for_clients_and_operators() -> Result<()> {
+    let mut store = Store::open(Path::new(":memory:"), None)?;
+    let t = now();
+    let owner = link_identified(&mut store, "one", json!({}), t);
+    call(&mut store, &owner, "start", json!({}))?;
+    let other_mgr = link_identified(&mut store, "one", json!({}), t);
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({ "id": other_mgr.id, "manager": true }),
+    )?;
+
+    let storage_a = link_identified(
+        &mut store,
+        "one",
+        json!({ "operator": true, "services": ["storage"] }),
+        t,
+    );
+    let storage_b = link_identified(
+        &mut store,
+        "one",
+        json!({ "operator": true, "services": ["storage"] }),
+        t,
+    );
+    let home = link_identified(
+        &mut store,
+        "one",
+        json!({ "operator": true, "services": ["tet", "storage"] }),
+        t,
+    );
+    let worker = link_identified(
+        &mut store,
+        "one",
+        json!({ "operator": true, "services": ["host", "tools"] }),
+        t,
+    );
+    let other_worker = link_identified(
+        &mut store,
+        "one",
+        json!({ "operator": true, "services": ["host"] }),
+        t,
+    );
+    for op in [&storage_a, &storage_b, &home, &worker] {
+        call(
+            &mut store,
+            &owner,
+            "approve",
+            json!({ "id": op.id, "trustOperator": true }),
+        )?;
+    }
+    call(
+        &mut store,
+        &other_mgr,
+        "approve",
+        json!({ "id": other_worker.id, "trustOperator": true }),
+    )?;
+
+    let client = link_identified(&mut store, "one", json!({}), t);
+    let temp = link_identified(&mut store, "one", json!({}), t);
+
+    // Client and temporary web tab can receive storage routes from multiple storage hosts without triggering single-home conflicts.
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({
+            "id": client.id,
+            "routes": [
+                make_route(&storage_a.id, &client.id, "storage"),
+                make_route(&storage_b.id, &client.id, "storage"),
+                make_route(&home.id, &client.id, "storage"),
+            ]
+        }),
+    )?;
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({
+            "id": temp.id,
+            "temporary": true,
+            "routes": [make_route(&storage_a.id, &temp.id, "storage")]
+        }),
+    )?;
+
+    // Tet home and paired execution hosts approved by the same manager can connect 1-hop to storage hosts.
+    call(
+        &mut store,
+        &owner,
+        "grant",
+        make_route(&storage_a.id, &home.id, "storage"),
+    )?;
+    call(
+        &mut store,
+        &owner,
+        "grant",
+        make_route(&storage_a.id, &worker.id, "storage"),
+    )?;
+
+    // Reject storage-only peer as client, operator approved by another manager, and non-storage host.
+    assert_eq!(
+        call(
+            &mut store,
+            &owner,
+            "grant",
+            make_route(&storage_a.id, &storage_b.id, "storage")
+        )
+        .unwrap_err()
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &mut store,
+            &owner,
+            "grant",
+            make_route(&storage_a.id, &other_worker.id, "storage")
+        )
+        .unwrap_err()
+        .0,
+        403
+    );
+    assert_eq!(
+        call(
+            &mut store,
+            &owner,
+            "grant",
+            make_route(&worker.id, &client.id, "storage")
+        )
+        .unwrap_err()
+        .0,
+        403
+    );
+    Ok(())
+}

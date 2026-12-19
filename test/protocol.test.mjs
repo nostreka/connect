@@ -1181,3 +1181,39 @@ test("account tiers raise relay and device limits per account from config and SQ
   const paidOverflow = (await post(srv, "link", opaque(), { publicKey: genKey() })).json.id;
   assert.equal((await post(srv, "identify", paidJwt, { id: paidOverflow })).status, 429);
 });
+
+// Catches regressions in storage-only and 4-service operator handshakes, storage hint subscriptions, and 1-hop channel revocation.
+test("storage service supports storage-only and 4-service operators, hints and 1-hop channels", { timeout: 15000 }, async t => {
+  const srv = await start(t);
+  const jwt = srv.token();
+  const owner = await linkDevice(srv, jwt);
+  assert.equal((await post(srv, "start", owner.token, {})).status, 204);
+  const storageOnly = await linkDevice(srv, jwt, { operator: true, services: ["storage"] });
+  const allServices = await linkDevice(srv, jwt, { operator: true, services: ["host", "tet", "tools", "storage"] });
+  for (const op of [storageOnly, allServices]) {
+    assert.equal((await post(srv, "approve", owner.token, { id: op.id, trustOperator: true })).status, 204);
+  }
+  const clientStorage = makeGrant(storageOnly.id, owner.id, "storage");
+  const tetToStorage = makeGrant(storageOnly.id, allServices.id, "storage");
+  assert.equal((await post(srv, "grant", owner.token, clientStorage.grant)).status, 204);
+  assert.equal((await post(srv, "grant", owner.token, tetToStorage.grant)).status, 204);
+
+  const storageEp = await control(t, srv, storageOnly, ["storage"]);
+  const homeEp = await control(t, srv, allServices, ["host", "tet", "tools", "storage"]);
+  const clientEp = await control(t, srv, owner);
+
+  homeEp.send({ type: "subscribe", ids: [tetToStorage.id] });
+  assert.deepEqual((await storageEp.event("watch")).services, ["storage"]);
+  storageEp.send({ type: "hint", service: "storage" });
+  assert.equal((await homeEp.event("hint")).id, tetToStorage.id);
+
+  const clientCh = await openChannel(clientEp, storageEp, clientStorage);
+  const homeCh = await openChannel(homeEp, storageEp, tetToStorage);
+  assert.notEqual(clientCh, homeCh);
+
+  assert.equal((await post(srv, "revoke", owner.token, { id: clientStorage.id })).status, 204);
+  assert.equal((await storageEp.event("closed")).channel, clientCh);
+  assert.equal((await clientEp.event("closed")).code, 4003);
+  storageEp.send({ type: "lease", channels: [clientCh, homeCh], challenge: "storage-check" });
+  assert.deepEqual((await storageEp.event("lease")).channels, [homeCh]);
+});

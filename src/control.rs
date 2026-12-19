@@ -221,10 +221,13 @@ impl State {
                 )?;
                 if !services.is_empty() {
                     let allowed: Vec<String> = serde_json::from_str(string(&d, "services")?)?;
+                    let mut seen = HashSet::with_capacity(services.len());
                     ensure(
                         d["operator"] == 1
-                            && services.len() <= 3
-                            && services.iter().all(|s| allowed.contains(s)),
+                            && services.len() <= crate::store::SERVICES.len()
+                            && services
+                                .iter()
+                                .all(|s| seen.insert(s.as_str()) && allowed.contains(s)),
                         403,
                     )?;
                 }
@@ -381,7 +384,7 @@ impl State {
                         .db
                         .prepare_cached(
                             "SELECT host,service FROM routes
-                            WHERE id=? AND device=? AND pending=0 AND service IN ('host','tet')",
+                            WHERE id=? AND device=? AND pending=0 AND service IN ('host','tet','storage')",
                         )?
                         .query_row(params![route, ep.device], |row| {
                             Ok((row.get(0)?, row.get(1)?))

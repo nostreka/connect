@@ -167,7 +167,7 @@ Keep the archive’s directory and file permissions (0755 and 0644 for web asset
 
 ## Connect to a service
 
-A manager grants one device access to a specific host, Tet home or host’s tools. Use `POST /v1/approve` with `trustOperator: true` to approve a pending operator. Include `routes` when approving a device or send a single route to `POST /v1/grant` for an enrolled recipient. Both endpoints reject embedded `grant` invitations. Each endpoint of the route receives a separately encrypted envelope. A tools grant lets the selected Tet home submit work and manage its own jobs on that computer. It does not open a general SDK connection.
+A manager grants one device access to a specific host, Tet home, host’s tools or storage host. Use `POST /v1/approve` with `trustOperator: true` to approve a pending operator. Include `routes` when approving a device or send a single route to `POST /v1/grant` for an enrolled recipient. Both endpoints reject embedded `grant` invitations. Each endpoint of the route receives a separately encrypted envelope. A tools grant lets the selected Tet home submit work and manage its own jobs on that computer. It does not open a general SDK connection. A storage grant lets clients, the Tet home and paired operator hosts connect directly 1-hop to a storage host without granting coding execution (`host`/`tools`).
 
 A `guidance` route terminates on the Tet operator but has a separate route ID, keys and revocation. A contact, conversation or tools grant cannot open it. Its two encrypted envelopes carry the private scope, including the Space, target instance and selected entries when applicable. Multiple grants per pair can coexist. Each envelope is limited to 8192 encoded bytes, with up to 128 guidance routes per account.
 
