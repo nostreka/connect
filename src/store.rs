@@ -1280,6 +1280,7 @@ impl Store {
             .and_then(Value::as_str)
             .ok_or(Error(400))?;
         let guidance = service == "guidance";
+        let manage = service == "manage";
         let limit = if guidance { 8192 } else { 2048 };
         ensure(
             valid_id(id)
@@ -1289,7 +1290,7 @@ impl Store {
                 && valid_id(device_auth)
                 && host_id != device_id_str
                 && host_auth != device_auth
-                && (guidance || SERVICES.contains(&service))
+                && (guidance || manage || SERVICES.contains(&service))
                 && encoded(host_box, 80, limit)
                 && encoded(device_box, 80, limit),
             400,
@@ -1319,14 +1320,19 @@ impl Store {
         }
         .ok_or(Error(403))?;
         let host_services: Vec<String> = serde_json::from_str(&host.services)?;
+        let host_offers = if guidance {
+            host_services.iter().any(|s| s == "tet")
+        } else if manage {
+            host_services.iter().any(|s| s == "host" || s == "tet")
+        } else {
+            host_services.iter().any(|s| s == service)
+        };
         ensure(
             host.account.as_deref() == Some(account)
                 && host.operator != 0
                 && host.expires.is_none()
                 && host.approved_by.as_deref() == Some(ctx.id)
-                && host_services
-                    .iter()
-                    .any(|s| s == if guidance { "tet" } else { service })
+                && host_offers
                 && client.account.as_deref() == Some(account)
                 && client.expires.is_none(),
             403,
@@ -1348,6 +1354,14 @@ impl Store {
                     403,
                 )?;
             }
+        } else if manage {
+            ensure(
+                client.operator == 0
+                    && (client.id == ctx.id
+                        || client.manager != 0
+                        || client.approved_by.as_deref() == Some(ctx.id)),
+                403,
+            )?;
         } else if service == "tools" {
             let client_services: Vec<String> = serde_json::from_str(&client.services)?;
             ensure(

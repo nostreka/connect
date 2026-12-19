@@ -70,7 +70,10 @@ impl State {
             self.authorize(&hello.id, &hello.token, hello.with_tet.as_deref())?
         };
         let is_host = grant.side == "host";
-        ensure(is_host || hello.with_tet.is_none(), 403)?;
+        ensure(
+            grant.service != "manage" && (is_host || hello.with_tet.is_none()),
+            403,
+        )?;
         let room = self.room(&grant.account)?;
         ensure(!room.channels.values().any(|c| c.route == hello.id), 409)?;
         ensure(
