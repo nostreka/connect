@@ -69,6 +69,9 @@ function makeAiDir(t) {
     ["client/view/preview.html", "<!doctype html><p>preview</p>"],
     ["client/view/tet-small.svg", "<svg/>"],
     ["client/view/inter-latin-wght-normal-6JQDYOT4.woff2", "wOF2-fake-font-data"],
+    ["client/view/chunk-2MSIMQOV.js", "export const shared = true;"],
+    ["client/view/code-editor-GHV67S3N.js", "export const editor = true;"],
+    ["client/view/file.js", "/* desktop-only */"],
     ["web/page/nostreka.svg", "<svg/>"],
     ["web/page/device.js", "export const version = 3;"],
     ["web/page/profile.js", "export {};"],
@@ -251,6 +254,13 @@ test("management and the static API 5 client cannot resume old Web sessions", as
   assert.doesNotMatch(preview.headers.get("content-security-policy"), /allow-same-origin/);
   const font = await fetch(srv.origin + "/app/inter-latin-wght-normal-6JQDYOT4.woff2");
   assert.equal(font.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  // Split esbuild JS chunks (e.g. CodeMirror 6) are served immutably while desktop-only client/view/file.js stays hidden.
+  for (const chunk of ["chunk-2MSIMQOV.js", "code-editor-GHV67S3N.js"]) {
+    const res = await fetch(srv.origin + "/app/" + chunk);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  }
+  assert.equal((await fetch(srv.origin + "/app/file.js")).status, 404);
 
   const publicKey = genKey();
   for (const opts of [{ web: true }, { webOrigin: "https://host.example", operator: true }, { name: "Personal computer" }]) {
