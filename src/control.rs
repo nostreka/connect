@@ -586,11 +586,17 @@ impl Room {
         {
             return refuse("busy");
         }
-        let Some((&host, operator)) = self
-            .clients
-            .iter()
-            .find(|(_, e)| e.serves(&g.host, &g.service))
-        else {
+        let target = if g.service == "manage" {
+            self.clients
+                .iter()
+                .find(|(_, e)| e.serves(&g.host, "host"))
+                .or_else(|| self.clients.iter().find(|(_, e)| e.serves(&g.host, "tet")))
+        } else {
+            self.clients
+                .iter()
+                .find(|(_, e)| e.serves(&g.host, &g.service))
+        };
+        let Some((&host, operator)) = target else {
             return refuse(if self.legacy.get(route).is_some_and(Pair::listening) {
                 "legacy"
             } else {
