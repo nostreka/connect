@@ -16,6 +16,14 @@ use std::{
     path::Path,
 };
 
+fn is_hashed(name: &str, ext: &str) -> bool {
+    name.strip_suffix(ext)
+        .and_then(|n| n.rsplit_once('-'))
+        .is_some_and(|(prefix, hash)| {
+            !prefix.is_empty() && hash.len() == 8 && hash.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
 struct Asset {
     mime: &'static str,
     bytes: Bytes,
@@ -55,11 +63,7 @@ impl Asset {
         };
         let cache = if mime.starts_with("text/html") || mime == "application/json" {
             "no-store"
-        } else if name
-            .strip_suffix(".woff2")
-            .and_then(|n| n.rsplit_once('-'))
-            .is_some_and(|(_, h)| h.len() == 8 && h.bytes().all(|c| c.is_ascii_alphanumeric()))
-        {
+        } else if is_hashed(name, ".woff2") || is_hashed(name, ".js") {
             "public, max-age=31536000, immutable"
         } else {
             "public, max-age=0, must-revalidate"
@@ -213,7 +217,10 @@ impl Assets {
             }
             for entry in fs::read_dir(root.join("client/view"))? {
                 let name = entry?.file_name();
-                if let Some(file) = name.to_str().filter(|n| n.ends_with(".woff2")) {
+                if let Some(file) = name
+                    .to_str()
+                    .filter(|n| n.ends_with(".woff2") || is_hashed(n, ".js"))
+                {
                     add("client/view", file)?;
                 }
             }
