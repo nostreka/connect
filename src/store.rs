@@ -1436,9 +1436,9 @@ impl Store {
                     && !trust_operator
                     && !has_key
                     && !routes.is_empty()
-                    && routes.iter().all(|r| {
-                        matches!(r["service"].as_str(), Some("tet" | "host" | "storage"))
-                    }),
+                    && routes
+                        .iter()
+                        .all(|r| matches!(r["service"].as_str(), Some("tet" | "host" | "storage"))),
                 403,
             )?;
         }
