@@ -42,10 +42,41 @@ impl Store {
             403,
         )?;
         let build = json_safe_nonneg_i64(body.get("build")).ok_or(Error(400))?;
-        Ok(self.db.execute(
+        let changed = self.db.execute(
             "UPDATE devices SET build=?1 WHERE id=?2 AND build IS NOT ?1",
             params![build, ctx.id],
-        )? != 0)
+        )? != 0;
+        if changed && let Some(account) = ctx.account {
+            self.prune_failed(account)?;
+        }
+        Ok(changed)
+    }
+
+    fn newest_build(&self, account: &str) -> Result<Option<i64>> {
+        Ok(self.db.query_row(
+            "SELECT MAX(build) FROM devices
+             WHERE account=? AND operator=1 AND blocked=0 AND expires IS NULL",
+            [account],
+            |row| row.get(0),
+        )?)
+    }
+
+    // A host running a newer build means the feed has moved past every older
+    // failure, so no host can take those builds again. Forget them.
+    fn prune_failed(&self, account: &str) -> Result<()> {
+        let Some(newest) = self.newest_build(account)? else {
+            return Ok(());
+        };
+        let mut state = self.account_updates(account)?;
+        let before = state.failed.len();
+        state.failed.retain(|f| f.build >= newest);
+        if state.failed.len() != before {
+            self.db.execute(
+                "UPDATE account_updates SET failed=? WHERE account=?",
+                params![serde_json::to_string(&state.failed)?, account],
+            )?;
+        }
+        Ok(())
     }
 
     fn account_updates(&self, account: &str) -> Result<Updates> {
@@ -104,6 +135,7 @@ impl Store {
                     "UPDATE account_updates SET holder=NULL,build=NULL,failed=? WHERE account=?",
                     params![serde_json::to_string(&state.failed)?, account],
                 )?;
+                self.prune_failed(account)?;
             }
             _ => return Err(Error(400)),
         }
@@ -116,7 +148,15 @@ impl Store {
         account: &str,
         roster: &[RosterRow],
     ) -> Result<Value> {
-        let state = self.account_updates(account)?;
+        let mut state = self.account_updates(account)?;
+        let newest = roster
+            .iter()
+            .filter(|row| row.operator && !row.blocked && row.expires.is_none())
+            .filter_map(|row| row.build)
+            .max();
+        if let Some(newest) = newest {
+            state.failed.retain(|f| f.build >= newest);
+        }
         let failed_builds: Vec<i64> = state.failed.iter().map(|f| f.build).collect();
         let mut result = json!({"busy": state.holder.is_some(), "failedBuilds": failed_builds});
         let services: Vec<String> = serde_json::from_str(ctx.services)?;
