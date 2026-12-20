@@ -13,7 +13,10 @@ use crate::quota::Tier;
 use crate::{digest, now, valid_id};
 
 mod people;
+mod push;
 mod updates;
+
+pub use push::PushToken;
 
 const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
 const RAW_SNAPSHOT_LIMIT: usize = 12 * 1024 * 1024;
@@ -92,6 +95,11 @@ CREATE TABLE IF NOT EXISTS account_updates (
 CREATE TRIGGER IF NOT EXISTS free_update_slot AFTER DELETE ON devices BEGIN
   UPDATE account_updates SET holder=NULL, build=NULL WHERE account=OLD.account AND holder=OLD.id;
 END;
+CREATE TABLE IF NOT EXISTS push_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  device TEXT UNIQUE NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  token TEXT UNIQUE NOT NULL, production INTEGER NOT NULL, bundle TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS routes_device ON routes(device);
 CREATE INDEX IF NOT EXISTS routes_issuer ON routes(issuer);
 CREATE INDEX IF NOT EXISTS ended_sessions_until ON ended_sessions(until);
@@ -228,7 +236,7 @@ pub fn valid_origin(origin: &str) -> bool {
     }
 }
 
-fn encoded(value: &str, min: usize, max: usize) -> bool {
+pub(crate) fn encoded(value: &str, min: usize, max: usize) -> bool {
     let bytes = value.as_bytes();
     let len = bytes.len();
     if len < min || len > max {
@@ -371,7 +379,7 @@ pub fn delete_account(path: &Path, origin: &str, external: &str) -> Result<()> {
         )?;
     }
     drop(identities);
-    // Foreign keys remove hosted routes, update state, sync declarations, heads and all block states.
+    // Foreign keys remove hosted routes, update state, push tokens, sync declarations, heads and all block states.
     let devices = tx.execute("DELETE FROM devices WHERE account=?", [&account])?;
     tx.execute("DELETE FROM identities WHERE account=?", [&account])?;
     tx.execute("DELETE FROM vaults WHERE account=?", [&account])?;
@@ -817,6 +825,8 @@ impl Store {
             "DELETE FROM person_consents WHERE home=?1 OR issuer=?1",
             [id],
         )?;
+        self.db
+            .execute("DELETE FROM push_tokens WHERE device=?", [id])?;
         self.db.execute(
             "UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, hostBox=NULL, deviceBox=NULL
              WHERE host=?1 OR device=?1 OR issuer=?1",

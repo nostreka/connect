@@ -5,7 +5,10 @@ use crate::{
     digest,
     directory::{Reply, Room, State},
     error::{Error, Result, ensure},
-    now, random,
+    now,
+    push::Notice,
+    quota::Rate,
+    random,
     relay::{Lease, Outbox, Port, Session, live},
     store::Store,
     valid_id,
@@ -354,6 +357,27 @@ impl State {
         })
     }
 
+    // A queued delivery goes out only while its operator is connected and its
+    // route and exact token registration are still live.
+    pub fn deliverable(
+        &self,
+        account: &str,
+        host: &str,
+        device: &str,
+        registration: i64,
+    ) -> Result<bool> {
+        let connected = self.rooms.get(account).is_some_and(|room| {
+            room.clients
+                .values()
+                .any(|ep| ep.device == host && ep.out.open() && !ep.services.is_empty())
+        });
+        Ok(connected
+            && self
+                .store
+                .push_target(host, device)?
+                .is_some_and(|target| target.id == registration))
+    }
+
     pub fn control(&mut self, account: &str, id: u64, v: &Value) -> Result<()> {
         let kind = string(v, "type")?;
         if kind == "signal" {
@@ -489,6 +513,35 @@ impl State {
                 }
                 ep.out
                     .event(json!({"type":"lease","challenge":challenge,"channels":granted}));
+            }
+            // An operator announces events to recipients of its own host or Tet routes.
+            "notify" => {
+                ensure(!ep.services.is_empty(), 403)?;
+                let notice = Notice::parse(v, room.tier.devices as usize)?;
+                let host = ep.device.clone();
+                let room = self.rooms.get_mut(account).unwrap();
+                // Up to 30 notifications at once, then one every two seconds per operator.
+                if !room
+                    .notices
+                    .entry(host.clone())
+                    .or_insert_with(|| Rate::new(60))
+                    .take(2, 1, 60)
+                {
+                    return Ok(());
+                }
+                let Some(queue) = &self.push else {
+                    eprintln!("Dropped a notification because APNs is not configured");
+                    return Ok(());
+                };
+                for (device, sealed) in &notice.recipients {
+                    if let Some(target) = self.store.push_target(&host, device)?
+                        && queue
+                            .try_send(notice.delivery(account, &host, device, target, sealed))
+                            .is_err()
+                    {
+                        eprintln!("Dropped a notification because the APNs queue is full");
+                    }
+                }
             }
             // A foreground request may reuse a direct, encrypted channel.
             // Only its authenticated recipient can report this use.

@@ -102,6 +102,21 @@ impl Directory {
         recv.await.map_err(|_| Error(503))?
     }
 
+    // Background work waits for room in the queue instead of failing under load.
+    pub async fn wait_call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (send, recv) = oneshot::channel();
+        self.jobs
+            .send(Box::new(move |d| {
+                let _ = send.send(f(d));
+            }))
+            .await
+            .map_err(|_| Error(503))?;
+        recv.await.map_err(|_| Error(503))?
+    }
+
     pub async fn request(&self, req: Arc<Request>, wait: bool) -> Result<Reply> {
         let access = matches!(
             req.action.as_str(),
@@ -217,6 +232,7 @@ pub struct Room {
     pub tier: Tier,
     pub opens: Rate,
     pub signals: Rate,
+    pub notices: HashMap<String, Rate>,
     requests: Rate,
     pub last_seen: Instant,
     pub next_channel: u32,
@@ -240,6 +256,7 @@ impl Room {
             last_seen: Instant::now(),
             opens: Rate::new(tier.opens_burst),
             signals: Rate::new(tier.signals_burst),
+            notices: HashMap::new(),
             requests: Rate::new(tier.requests_burst),
             next_channel: 1,
         }
@@ -310,6 +327,7 @@ pub struct State {
     pub origin: String,
     pub stun: Option<String>,
     pub allowed: Option<String>,
+    pub push: Option<mpsc::Sender<crate::push::Delivery>>,
     cutoff: i64,
     cleaned: Instant,
 }
@@ -372,6 +390,7 @@ impl State {
             allowed,
             stun,
             limits,
+            push: None,
             tickets: Tickets::default(),
             rooms: HashMap::new(),
             busy: HashSet::new(),
@@ -429,6 +448,11 @@ impl State {
                 .store
                 .db
                 .execute("DELETE FROM egress WHERE day<?", [time / 86_400_000 - 1]);
+            for room in self.rooms.values_mut() {
+                // A bucket idle for a full refill is full again, so forgetting it changes nothing.
+                room.notices
+                    .retain(|_, rate| rate.idle() < crate::push::REFILL_SECS);
+            }
             self.rooms.retain(|_, r| {
                 !r.idle()
                     || Arc::strong_count(&r.budget) != 1
@@ -660,6 +684,14 @@ impl State {
                     .take(1, room.tier.requests_rate, room.tier.requests_burst),
                 429,
             )?;
+        }
+        if action == "push" {
+            self.store.register_push(&d, body)?;
+            return Ok(Reply::Json(Value::Null));
+        }
+        if action == "push/delete" {
+            self.store.unregister_push(&d)?;
+            return Ok(Reply::Json(Value::Null));
         }
         let tier = self.tier(account)?;
         if action == "updates" {

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 
 const controls = ["installation", "identities", "ended_sessions", "devices", "vaults",
-  "routes", "person_consents", "sync_support", "sync_heads", "egress", "account_tiers", "account_updates"];
+  "routes", "person_consents", "sync_support", "sync_heads", "egress", "account_tiers", "account_updates", "push_tokens"];
 const digest = value => createHash("sha256").update(value).digest("hex");
 
 function check(db) {

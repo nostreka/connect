@@ -207,11 +207,19 @@ impl App {
                     relay::run(socket, dir, kind, space, pending).await;
                 }));
         }
+        let push = path == "/v1/push";
         ensure(
-            parts.method == Method::POST && parts.uri.query().is_none(),
+            parts.uri.query().is_none()
+                && if push {
+                    matches!(parts.method, Method::PUT | Method::DELETE)
+                } else {
+                    parts.method == Method::POST
+                },
             404,
         )?;
         let action = match path {
+            "/v1/push" if parts.method == Method::PUT => "push",
+            "/v1/push" => "push/delete",
             "/v1/web" | "/v1/renew" | "/v1/leave" | "/v1/check" | "/v1/hosts" | "/v1/open"
             | "/v1/redeem" | "/v1/recover" | "/v1/recovery" | "/v1/accept" => {
                 return Err(Error(410));
@@ -276,10 +284,12 @@ impl App {
             .trim();
         let raw = action == "sync/stage" || action == "write" && media == OCTET;
         let limit = match action {
+            "push/delete" => 0,
             "sync/stage" => 512 * 1024 + 43,
             "sync/commit" => self.max_commit_body,
             // A sleeping long poll retains its parsed request for up to 20s.
-            "read" | "status" | "updates" | "fleet" | "block" | "sync/head" | "sync/block" => 1024,
+            "read" | "status" | "updates" | "fleet" | "block" | "sync/head" | "sync/block"
+            | "push" => 1024,
             "write" if raw => 12 * MIB,
             "start" | "write" | "remove" | "approve" => 16 * MIB + 512 * 1024,
             _ => SMALL,
@@ -302,7 +312,11 @@ impl App {
                 })
                 .await?;
         }
-        ensure(media == if raw { OCTET } else { "application/json" }, 415)?;
+        // A removal carries no body.
+        ensure(
+            action == "push/delete" || media == if raw { OCTET } else { "application/json" },
+            415,
+        )?;
         if let Some(size) = h.get("content-length") {
             ensure(
                 size.to_str()
@@ -334,6 +348,8 @@ impl App {
                 json!({})
             };
             (fields, Some(data))
+        } else if action == "push/delete" {
+            (json!({}), None)
         } else {
             let max_tokens = self.max_json_tokens;
             let value: Value = if data.len() > SMALL {
