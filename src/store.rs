@@ -21,9 +21,10 @@ const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
 pub(crate) const SERVICES: &[&str] = &["host", "tet", "tools", "storage"];
 const LINK_TTL_MS: i64 = 10 * 60 * 1000;
 const TEMPORARY_TTL_MS: i64 = 30 * 60 * 1000;
+const SESSION_IDLE_HOURS: i64 = 30 * 24;
 
 fn session_cutoff(time: i64) -> i64 {
-    let idle_ms = 30 * 24 * 60 * 60 * 1000_i64;
+    let idle_ms = SESSION_IDLE_HOURS * 3_600_000;
     #[cfg(test)]
     let idle_ms = crate::option("CONNECT_TEST_SESSION_IDLE_MS")
         .map(|s| s.parse::<i64>().expect("invalid test session idle limit"))
@@ -755,11 +756,15 @@ impl Store {
     // A request queued after the cutoff cannot revive a session between sweeps.
     pub fn record_use(&self, device: &str) -> Result<()> {
         let time = now();
+        let cutoff = session_cutoff(time);
+        // Write at most once per hour, scaled with the idle period in tests.
+        let hour_ms = (time - cutoff) / SESSION_IDLE_HOURS;
         self.db
             .prepare_cached(
-                "UPDATE devices SET sessionLastUsed=? WHERE id=? AND sessionLastUsed>?",
+                "UPDATE devices SET sessionLastUsed=?1 WHERE id=?2
+                 AND sessionLastUsed>?3 AND sessionLastUsed<=?1-?4",
             )?
-            .execute(params![time, device, session_cutoff(time)])?;
+            .execute(params![time, device, cutoff, hour_ms])?;
         Ok(())
     }
 

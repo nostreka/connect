@@ -931,6 +931,7 @@ test("session use slides the idle limit and expiry withdraws every route", { tim
     return { client, routes, approved: me.lastUsed, socket: await control(t, srv, client, [], { web: true }) };
   };
   const active = await session(), tab = await session();
+  await delay(10); // Past one simulated hour in the three-second trial.
   const background = await openChannel(tab.socket, op, tab.routes[0], { background: true });
   const channel = await openChannel(active.socket, op, active.routes[0]);
   assert.ok((await status(active.client)).devices[0].lastUsed > active.approved);
@@ -968,7 +969,7 @@ test("session use slides the idle limit and expiry withdraws every route", { tim
   assert.equal((await status(operator)).routes.some(r => r.device === tab.client.id), false);
 });
 
-// A session must stay a content-only recipient even after later grants and legacy connections.
+// Sessions stay content-only and repeated requests within the same hour must not rewrite last use.
 test("session approval excludes elevated roles and only recipient route requests count", async t => {
   const srv = await start(t);
   const { owner, operator } = await enrolled(srv);
@@ -989,11 +990,24 @@ test("session approval excludes elevated roles and only recipient route requests
   const state = async () => (await post(srv, "status", client.token)).json;
   const before = await state();
   assert.ok(!before.syncAvailable);
+  const tet = makeGrant(operator.id, client.id, "tet");
+  assert.equal((await grant(tet)).status, 204);
+  const controlSocket = await control(t, srv, client);
+  const home = await control(t, srv, operator, ["tet"]);
+  const channel = await openChannel(controlSocket, home, tet);
+  controlSocket.send({ type: "use", channel });
+  controlSocket.send({ type: "ticket" });
+  await controlSocket.event("ticket"); // The preceding use was processed.
+  assert.equal((await state()).devices[0].lastUsed, before.devices[0].lastUsed);
+  const db = new DatabaseSync(join(srv.data, "connect.sqlite"));
+  const previous = Date.now() - 3_600_000;
+  db.prepare("UPDATE devices SET sessionLastUsed=? WHERE id=?").run(previous, client.id);
+  db.close();
   const dial = token => dialWs(t, srv.origin, { id: host.id, token, nonce: opaque() });
   const op = dial(host.a);
   await op.ready;
   assert.equal(await dial(opaque()).closed(), 4003);
-  assert.equal((await state()).devices[0].lastUsed, before.devices[0].lastUsed);
+  assert.equal((await state()).devices[0].lastUsed, previous);
   const device = dial(host.b);
   await device.next();
   assert.ok((await state()).devices[0].lastUsed > before.devices[0].lastUsed);
