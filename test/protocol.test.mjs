@@ -539,6 +539,15 @@ test("update status reports live holder presence and failure reporters without e
     assert.deepEqual(after.failures, [{ build: 42, device: peer.id }]);
   }
   assert.deepEqual((await post(srv, "status", peer.token)).json.updates, { busy: false, failedBuilds: [42] });
+
+  // Once any host of the account runs a newer build, the older failure is gone for everyone.
+  assert.equal((await post(srv, "status", home.token, { build: 43 })).status, 200);
+  for (const viewer of [home, owner]) {
+    const after = (await post(srv, "status", viewer.token)).json.updates;
+    assert.deepEqual(after.failedBuilds, []);
+    assert.deepEqual(after.failures, []);
+  }
+  assert.deepEqual((await post(srv, "status", peer.token)).json.updates, { busy: false, failedBuilds: [] });
 });
 
 // Blocking or removing a holder must wake waiting operators and leave the slot available.
