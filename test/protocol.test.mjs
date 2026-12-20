@@ -465,6 +465,65 @@ async function enrolled(srv, jwt = srv.token()) {
   return { owner, operator, host, tet };
 }
 
+// A competing take or a delayed outcome must never displace a newer update or expose it to peers.
+test("update slots compare holder and build and isolate operator status", async t => {
+  const srv = await start(t);
+  const { owner, operator: home } = await enrolled(srv);
+  const peer = await linkDevice(srv, srv.token(), { operator: true, services: ["storage"] });
+  const update = (device, op, build, holder) => post(srv, "updates", device.token, { op, build, holder });
+  const status = (device, build) => post(srv, "status", device.token, { build });
+  assert.equal((await update(peer, "take", 42)).status, 403);
+  assert.equal((await update(owner, "take", 42)).status, 403);
+  assert.equal((await status(owner, 42)).status, 403);
+  assert.equal((await post(srv, "approve", owner.token, { id: peer.id, trustOperator: true })).status, 204);
+  assert.equal((await status(peer, -1)).status, 400);
+  assert.equal((await status(peer, 40)).status, 200);
+  assert.equal((await status(home, 41)).status, 200);
+  assert.equal((await update(home, "take", 42)).status, 204);
+  assert.equal((await update(home, "take", 42)).status, 204);
+  assert.equal((await update(home, "take", 43)).status, 409);
+  assert.equal((await update(peer, "take", 42)).status, 409);
+  assert.equal((await update(peer, "release", 42, home.id)).status, 403);
+  assert.equal((await update(home, "release", 42, home.id)).status, 204);
+  assert.equal((await update(peer, "take", 42)).status, 204);
+  assert.equal((await update(home, "fail", 42, home.id)).status, 409);
+  assert.equal((await update(peer, "fail", 42, peer.id)).status, 204);
+  assert.equal((await update(home, "take", 42)).status, 409);
+  assert.equal((await update(peer, "take", 43)).status, 204);
+  assert.equal((await update(peer, "release", 42, peer.id)).status, 409);
+  assert.deepEqual((await status(peer)).json.updates, { busy: true, failedBuilds: [42] });
+  const expected = {
+    busy: true, failedBuilds: [42], holder: { id: peer.id, build: 43 },
+    builds: { [home.id]: 41, [peer.id]: 40 },
+  };
+  assert.deepEqual((await status(owner)).json.updates, expected);
+  const directory = (await status(home)).json;
+  assert.deepEqual(directory.updates, expected);
+  assert.ok(!directory.devices.some(d => d.id === peer.id));
+});
+
+// Blocking or removing a holder must wake waiting operators and leave the slot available.
+test("retiring an operator frees its update slot and wakes status polls", { timeout: 10000 }, async t => {
+  const srv = await start(t);
+  const { owner, operator } = await enrolled(srv);
+  for (const action of ["block", "remove"]) {
+    const peer = await linkDevice(srv, srv.token(), { operator: true, services: ["host"] });
+    assert.equal((await post(srv, "approve", owner.token, { id: peer.id, trustOperator: true })).status, 204);
+    assert.equal((await post(srv, "updates", peer.token, { op: "take", build: 42 })).status, 204);
+    const { version, updates } = (await post(srv, "status", operator.token)).json;
+    assert.equal(updates.holder.id, peer.id);
+    const waiting = post(srv, "status", operator.token, { wait: true, version });
+    await delay(50);
+    const auth = action === "block" ? srv.token() : owner.token;
+    assert.equal((await post(srv, action, auth, { id: peer.id })).status, 204);
+    const after = (await waiting).json;
+    assert.notEqual(after.version, version);
+    assert.equal(after.updates.busy, false);
+    assert.equal(after.updates.holder, null);
+    assert.equal(after.updates.builds[peer.id], undefined);
+  }
+});
+
 // A unilateral consent must never expose another account or leave a usable relay after withdrawal.
 test("person relay requires both home managers and either can end the live pair", { timeout: 20000 }, async t => {
   const srv = await start(t);
@@ -1113,6 +1172,7 @@ test("offline account erasure closes access and purges the directory and encrypt
   const pending = await linkDevice(srv, login);
   const second = await enrolled(srv, other);
   const vault = opaque(128);
+  assert.equal((await post(srv, "updates", operator.token, { op: "take", build: 42 })).status, 204);
   assert.equal((await post(srv, "vault", owner.token, { box: vault })).status, 204);
   const { id } = await sidebar(srv, owner);
   const client = await control(t, srv, owner), op = await control(t, srv, operator, ["host"]);
@@ -1142,7 +1202,7 @@ test("offline account erasure closes access and purges the directory and encrypt
   try {
     assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
     assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
-    for (const table of ["accounts", "identities", "vaults", "devices", "sync_heads", "sync_blocks", "egress", "account_tiers"]) {
+    for (const table of ["accounts", "identities", "vaults", "devices", "sync_heads", "sync_blocks", "egress", "account_tiers", "account_updates"]) {
       const column = table === "accounts" ? "id" : "account";
       assert.equal(db.prepare(`SELECT 1 FROM ${table} WHERE ${column}=?`).get(srv.account), undefined);
     }
@@ -1194,6 +1254,8 @@ test("isolated recovery keeps only currently authorized access and matching live
   const original = readFileSync(copy);
   assert.ok(original.includes(pending.id));
   capture(copy, stale);
+  assert.equal((await post(srv, "status", operator.token, { build: 41 })).status, 200);
+  assert.equal((await post(srv, "updates", operator.token, { op: "take", build: 42 })).status, 204);
   assert.equal((await post(srv, "block", other, { id: blocked.id })).status, 204);
   assert.equal((await post(srv, "revoke", owner.token, { id: tet.id })).status, 204);
   assert.equal((await op.event("closed")).channel, cut);
@@ -1239,6 +1301,8 @@ test("isolated recovery keeps only currently authorized access and matching live
   }
   assert.ok((await post(after, "fleet", other)).json.devices.some(d => d.id === blocked.id && d.blocked));
   const status = (await post(after, "status", operator.token)).json;
+  assert.deepEqual(status.updates.holder, { id: operator.id, build: 42 });
+  assert.equal(status.updates.builds[operator.id], 41);
   for (const route of [retiring, tet, restricted, temporary]) {
     assert.ok(status.routes.some(r => r.id === route.id && r.pending && !r.box));
     assert.equal(await dialWs(t, after.origin, { id: route.id, token: route.b, nonce: opaque() }).closed(), 4003);

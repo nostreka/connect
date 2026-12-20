@@ -279,7 +279,7 @@ impl App {
             "sync/stage" => 512 * 1024 + 43,
             "sync/commit" => self.max_commit_body,
             // A sleeping long poll retains its parsed request for up to 20s.
-            "read" | "status" | "fleet" | "block" | "sync/head" | "sync/block" => 1024,
+            "read" | "status" | "updates" | "fleet" | "block" | "sync/head" | "sync/block" => 1024,
             "write" if raw => 12 * MIB,
             "start" | "write" | "remove" | "approve" => 16 * MIB + 512 * 1024,
             _ => SMALL,

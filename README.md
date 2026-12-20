@@ -55,7 +55,7 @@ Keep the existing origin, issuer and data directory. Update the host and Tet ope
 
 ## Limits for a public installation
 
-The server accepts up to 1 KiB of JSON for `read`, `status`, `fleet` and `block`. A new long poll gets `429` if its account already has 256 subscriptions across control sockets and long polls. The installation accepts up to 16,384 sleeping polls.
+The server accepts up to 1 KiB of JSON for `read`, `status`, `updates`, `fleet` and `block`. A new long poll gets `429` if its account already has 256 subscriptions across control sockets and long polls. The installation accepts up to 16,384 sleeping polls.
 
 The following settings are integer MiB per UTC day. Set a limit to zero to disable that traffic. The first exhausted account or server limit applies. These are engineering defaults for a self-hosted instance, not a billing plan.
 
@@ -165,6 +165,22 @@ Keep the archive’s directory and file permissions (0755 and 0644 for web asset
 - With the device bearer after identification, `POST /v1/vault` with `{}` returns `{box: string | null}` for that account, including while approval is pending. A connected manager can create the vault by sending `{box}` once. The box is opaque unpadded base64url, at most 64 KiB encoded. Creation returns `204`. To extend the host list, the unlocked client authenticates the vault, verifies the new host locally and encrypts the full list again. A manager sends `{box, previous}` with the unpadded base64url SHA-256 digest of the previous encoded box. A stale digest or a second create returns `409`. The client must unlock the current vault before retrying.
 - A manager grants management, sidebar sharing and services separately. Only a manager with the sidebar key can add a reader. An installed browser can also receive this key later from its original approver. When `status.syncAvailable` is true, the approver can submit `approve` with the device ID, key envelope and updated encrypted snapshot at the current revision and epoch. This preserves existing roles and routes. The receiving browser confirms the merge locally. Enrollment requests expire in ten minutes. An account can have up to 32 devices, including pending and blocked entries.
 
+## Coordinate host updates
+
+Connect grants one update slot per account. The slot has no timeout. The host verifies and installs its release locally. Use the device bearer and `Content-Type: application/json` for both endpoints. Build numbers are integers from 0 to 9007199254740991, shared across platforms.
+
+An approved operator can report its running build with `POST /v1/status` and `{"build":41}` alongside its usual status fields. Sending `{}` leaves the last report in place. A connected operator or manager receives `200` with an `updates` field in the usual status response. For example, an ordinary operator sees `"updates":{"busy":true,"failedBuilds":[40]}`. Managers and operators offering `tet` also see `"holder":{"id":"<device ID>","build":42}` and `"builds":{"<device ID>":41}` inside `updates`. The holder is `null` when the slot is free. The map includes every approved, unblocked operator on the account, with `null` until its first report. Other devices receive no `updates` field.
+
+Only approved operators can send `POST /v1/updates`. Each successful request returns `204` without a body.
+
+- `{"op":"take","build":42}` reserves the slot for the caller and target build. Retrying the same pair succeeds. Another holder, a different target while busy, or a previously failed build returns `409`.
+- `{"op":"release","holder":"<device ID>","build":42}` frees the slot after confirmation.
+- `{"op":"fail","holder":"<device ID>","build":42}` records the failed build for the account and frees the slot in one transaction.
+
+Use the caller’s full device ID for `holder`. A release or failure with no matching reservation returns `409` and changes nothing, including on retries after a lost response. Blocking or removing the holder frees the slot. Slot changes and new build reports wake status polls. Use `{"wait":true,"version":"<last version>"}` to wait up to 20 seconds (`204` on timeout). If `updates` is missing, a paired host must wait for slot support before updating.
+
+Malformed build or slot requests return `400`, invalid or blocked credentials `401`, and forbidden reports, slot actions or another device’s ID `403`. Both endpoints limit request bodies to 1 KiB (`413`).
+
 ## Connect to a service
 
 A manager grants one device access to a specific host, Tet home, host’s tools or storage host. Use `POST /v1/approve` with `trustOperator: true` to approve a pending operator. Include `routes` when approving a device or send a single route to `POST /v1/grant` for an enrolled recipient. Both endpoints reject embedded `grant` invitations. Each endpoint of the route receives a separately encrypted envelope. A tools grant lets the selected Tet home submit work and manage its own jobs on that computer. It does not open a general SDK connection. A storage grant lets clients, the Tet home and paired operator hosts connect directly 1-hop to a storage host without granting coding execution (`host`/`tools`).
@@ -195,7 +211,7 @@ Editing instructions for a Space requires a fresh unlock in the requesting tab. 
 
 ## Data and removal
 
-Connect stores a hash of the Clerk issuer and subject, public keys, approval relationships, credential hashes, revision numbers, encrypted payloads and expiry times. An enrolled operator receives its account identifier in its own status for local identity mapping. A directory record alone cannot prove authorization to a host. Clients and operators must authenticate grants independently. Check the recipient, account, service and current epoch before releasing keys or content.
+Connect stores a hash of the Clerk issuer and subject, public keys, approval relationships, credential hashes, revision numbers, encrypted payloads and expiry times. It also stores each host’s last reported release build, failed builds per account, and the update slot holder and target build. An enrolled operator receives its account identifier in its own status for local identity mapping. A directory record alone cannot prove authorization to a host. Clients and operators must authenticate grants independently. Check the recipient, account, service and current epoch before releasing keys or content.
 
 The original sync format stores a single encrypted snapshot. Format 2 stores a sealed manifest and opaque immutable blocks up to 512 KiB each. Clients stage changes through `/v2/sync/stage` and publish the full reference set through `/v2/sync/commit` against the current revision and key epoch. Readers use `/v2/sync/head` and `/v2/sync/block`. The server limits live data to 32 MiB and 1,024 blocks per account. Including staged and retired blocks, the ceilings are 128 MiB and 4,096 blocks per account and one million blocks per installation. The installation also limits the combined size of blocks, manifests and legacy snapshots to 16 GiB. Allow additional disk space for SQLite metadata and the WAL. Unreferenced data is eligible for cleanup after five minutes. Collection names and contents remain encrypted.
 
@@ -211,7 +227,7 @@ Blocking immediately disables the credential, ends forwarding and revokes affect
    nostreka-connect --delete-account
    ```
 
-   The command requires exclusive access to an existing installation. It removes membership (including identified requests), login mappings, grants, the vault, sync data and account usage in one transaction, then truncates the WAL. Installation-wide usage remains charged. An account-specific denial hash expires after 305 seconds, covering already issued JWTs. Expired denials are collected while the service is running. An unknown subject or a failed checkpoint returns an error. Verify the result before restarting, as the deletion can already be committed if a checkpoint fails.
+   The command requires exclusive access to an existing installation. It removes membership (including identified requests), login mappings, grants, the vault, host update state, sync data and account usage in one transaction, then truncates the WAL. Installation-wide usage remains charged. An account-specific denial hash expires after 305 seconds, covering already issued JWTs. Expired denials are collected while the service is running. An unknown subject or a failed checkpoint returns an error. Verify the result before restarting, as the deletion can already be committed if a checkpoint fails.
 4. Update the independent recovery state before reopening. Check that the old devices cannot connect and unaffected devices can reconnect. Handle external logs, processors and retained backups separately. This operation cannot erase copies on hosts or other devices.
 
 ### Rehearse recovery in isolation
@@ -227,7 +243,7 @@ node test/recovery.mjs restore snapshot.sqlite state.json "$CURRENT_SHA256" new-
 ```
 
 1. `snapshot` includes committed WAL data even with an active writer. Copying just the main file can lose committed rows. Protect the snapshot against disclosure and modification.
-2. `capture` reads one consistent transaction from an **independent, trusted current database** after the last change. In the exercise the original fixture survives, so it supplies this state after a block, a revocation and an erasure. The sensitive record includes device and grant metadata, credential hashes, encrypted envelopes, the vault, denials, usage and a digest over current sync data. Protect it separately. The command prints its SHA-256 digest.
+2. `capture` reads one consistent transaction from an **independent, trusted current database** after the last change. In the exercise the original fixture survives, so it supplies this state after a block, a revocation and an erasure. The sensitive record includes device and grant metadata, credential hashes, encrypted envelopes, the vault, host update state, denials, usage and a digest over current sync data. Protect it separately. The command prints its SHA-256 digest.
 3. Before recovery, authenticate both inputs and obtain `CURRENT_SHA256` from an independently trusted, up-to-date source. A checksum stored with the snapshot or recomputed from a supplied record cannot prove freshness. The exercise provides no off-site storage, encryption or freshness service. If the latest state cannot be established, **keep access closed**.
 4. `restore` requires a new directory. It replaces the entire directory of permissions and usage counters with the confirmed state, drops deleted accounts, pending enrollments, temporary sessions and uncommitted or retired blocks, and preserves pending revocations for operators. It checks the installation, schema, current account set, epochs, revisions and ciphertext of all retained manifests, snapshots and live blocks. A missing or changed payload requires a matching snapshot. It checks SQLite integrity, foreign keys and storage totals and checkpoints the WAL before naming the result `connect.sqlite`.
 5. In isolation, confirm denial of removed accounts, old sessions, blocked devices and revoked routes. Check current usage, the surviving device’s connection and its encrypted sync data. Reconcile independent host access separately. Restarting a directory cannot revoke an independent host session or erase a retained snapshot.
