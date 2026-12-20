@@ -31,6 +31,8 @@ const KINDS: [&str; 7] = [
 // Together with the longest conversation ID, the payload stays under the 4 KiB APNs limit.
 const MAX_BOX: usize = 3584;
 const MAX_CONVERSATION: usize = 128;
+// APNs rejects an apns-collapse-id longer than 64 bytes.
+const MAX_EVENT: usize = 64;
 // APNs rejects provider tokens older than an hour and refreshes more often than every 20 minutes.
 const BEARER_TTL: Duration = Duration::from_secs(45 * 60);
 const APPLE: [&str; 2] = [
@@ -54,13 +56,25 @@ pub struct Delivery {
     payload: Vec<u8>,
 }
 
-// Visible ASCII without JSON escapes is safe in a header and keeps the payload size exact.
+// Visible ASCII without JSON escapes keeps the payload size exact.
 fn label(v: &Value, max: usize) -> Result<String> {
     v.as_str()
         .filter(|s| {
             (1..=max).contains(&s.len())
                 && s.bytes()
                     .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+        })
+        .map(str::to_owned)
+        .ok_or(Error(400))
+}
+
+// The event ID is both the collapse header and a payload field for the extension.
+fn event_id(v: &Value) -> Result<String> {
+    v.as_str()
+        .filter(|s| {
+            (1..=MAX_EVENT).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
         })
         .map(str::to_owned)
         .ok_or(Error(400))
@@ -90,7 +104,7 @@ impl Notice {
         }
         Ok(Self {
             kind,
-            event: label(&v["eventId"], 64)?,
+            event: event_id(&v["eventId"])?,
             conversation: label(&v["conversation"], MAX_CONVERSATION)?,
             recipients,
         })
@@ -103,13 +117,13 @@ impl Notice {
             production: target.production,
             topic: target.topic,
             event: self.event.clone(),
-            payload: payload(self.kind, &self.conversation, sealed),
+            payload: payload(self.kind, &self.event, &self.conversation, sealed),
         }
     }
 }
 
 // The phone's extension opens the box. Until then the alert shows generic copy.
-fn payload(kind: &str, conversation: &str, sealed: &str) -> Vec<u8> {
+fn payload(kind: &str, event: &str, conversation: &str, sealed: &str) -> Vec<u8> {
     let title = if kind.starts_with("tet-") {
         "Tet"
     } else {
@@ -124,6 +138,7 @@ fn payload(kind: &str, conversation: &str, sealed: &str) -> Vec<u8> {
         },
         "box": sealed,
         "kind": kind,
+        "eventId": event,
     }))
     .unwrap()
 }
@@ -285,13 +300,35 @@ pub async fn run(apns: Apns, mut queue: mpsc::Receiver<Delivery>, dir: Directory
 mod tests {
     use super::*;
 
-    // Catches a larger box or conversation cap pushing a payload past the 4 KiB APNs limit.
+    // Catches a larger box, event or conversation cap pushing a payload past the 4 KiB APNs limit.
     #[test]
     fn largest_payload_fits_apns() {
         let sealed = "A".repeat(MAX_BOX);
+        let event = "e".repeat(MAX_EVENT);
         let conversation = "c".repeat(MAX_CONVERSATION);
         for kind in KINDS {
-            assert!(payload(kind, &conversation, &sealed).len() <= 4096);
+            assert!(payload(kind, &event, &conversation, &sealed).len() <= 4096);
+        }
+    }
+
+    // Catches an event ID that APNs would reject as a collapse ID or that is not URL-safe.
+    #[test]
+    fn event_ids_are_short_and_url_safe() {
+        let notice = |event: &str| {
+            Notice::parse(
+                &json!({"kind": "question", "eventId": event, "conversation": "c", "recipients": []}),
+                1,
+            )
+        };
+        assert!(notice(&format!("{}-._~", "e".repeat(MAX_EVENT - 4))).is_ok());
+        for bad in [
+            "",
+            "event 1",
+            "event:1",
+            "event/1",
+            &"e".repeat(MAX_EVENT + 1),
+        ] {
+            assert_eq!(notice(bad).err().map(|e| e.0), Some(400), "{bad}");
         }
     }
 }

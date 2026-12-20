@@ -1606,7 +1606,7 @@ test("notify relays sealed boxes to APNs over live routes and forgets gone token
   assert.deepEqual(JSON.parse(toOwner.body), {
     aps: { alert: { title: "Tet", body: "Nowe powiadomienie" }, "mutable-content": 1, sound: "default",
       "thread-id": "conversation-1" },
-    box, kind: "tet-message",
+    box, kind: "tet-message", eventId: "event-1",
   });
 
   const db = new DatabaseSync(join(srv.data, "connect.sqlite"), { readOnly: true });
