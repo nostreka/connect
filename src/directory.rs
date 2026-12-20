@@ -556,6 +556,10 @@ impl State {
     fn status(&mut self, d: &Value, body: &Value, wait: bool) -> Result<Reply> {
         validate_wait(body)?;
         let account = d["account"].as_str().unwrap_or_default();
+        // A woken poll is evaluated again. Never replay its older build report.
+        if wait && body.get("build").is_some() && self.store.report_build(d, body)? {
+            self.changed(account, "status");
+        }
         if wait && d["expires"].is_null() && !account.is_empty() && body["wait"] == true {
             let room = self.room(account)?;
             let status = room.directory(d["operator"] == 1);
@@ -650,6 +654,12 @@ impl State {
             )?;
         }
         let tier = self.tier(account)?;
+        if action == "updates" {
+            if self.access(|s| s.store.update_slot(&d, body))? {
+                self.changed(account, action);
+            }
+            return Ok(Reply::Json(Value::Null));
+        }
         if action == "vault" {
             let value = self.store.vault(&d, body)?;
             if let Some(sealed) = value["box"].as_str() {

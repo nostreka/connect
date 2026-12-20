@@ -22,6 +22,7 @@
   <ul>
   <li><strong>Sign-in.</strong> Registration requires confirmation of age (18+), an email address and a password. First and last names are optional. Clerk verifies the address and handles sign-in. Connect checks access using Clerk’s sign-in confirmation and account and session identifiers.</li>
   <li><strong>Devices.</strong> During pairing, Connect derives an identifier from the public key of the device, browser profile or temporary tab. It uses account and device identifiers, connection and block status, service type, permissions, transfer times and sizes to manage connections. The host receives the account identifier. Directly connected devices may see each other’s IP addresses. Connect stores the host list, private names and credentials used to grant access in encrypted form.</li>
+  <li><strong>Host updates.</strong> To update one host at a time, Connect stores the last release build number reported by each host, the device currently updating and its target build. It records which builds failed on the account so other hosts can skip them.</li>
   <li><strong>Optional sync.</strong> Connect stores encrypted sidebar data, including full web addresses. Bookmarks and history are enabled separately. The server sees the size and version of the data and which device saved it.</li>
   </ul>
   <h3>Site operation and security</h3>

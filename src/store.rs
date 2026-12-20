@@ -13,6 +13,7 @@ use crate::quota::Tier;
 use crate::{digest, now, valid_id};
 
 mod people;
+mod updates;
 
 const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
 const RAW_SNAPSHOT_LIMIT: usize = 12 * 1024 * 1024;
@@ -51,7 +52,7 @@ CREATE TABLE IF NOT EXISTS devices (
   expires INTEGER, account TEXT, manager INTEGER NOT NULL DEFAULT 0,
   operator INTEGER NOT NULL DEFAULT 0, services TEXT NOT NULL DEFAULT '[]',
   blocked INTEGER NOT NULL DEFAULT 0, temporaryUntil INTEGER,
-  approvedBy TEXT, keyBox TEXT, keySender TEXT, sessionLastUsed INTEGER
+  approvedBy TEXT, keyBox TEXT, keySender TEXT, sessionLastUsed INTEGER, build INTEGER
 );
 CREATE INDEX IF NOT EXISTS membership ON devices(account);
 CREATE INDEX IF NOT EXISTS pending ON devices(expires);
@@ -83,6 +84,14 @@ CREATE TABLE IF NOT EXISTS vaults (
 CREATE TABLE IF NOT EXISTS ended_sessions (
   session TEXT PRIMARY KEY, until INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS account_updates (
+  account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  holder TEXT, build INTEGER, failed TEXT NOT NULL DEFAULT '[]',
+  CHECK ((holder IS NULL) = (build IS NULL))
+);
+CREATE TRIGGER IF NOT EXISTS free_update_slot AFTER DELETE ON devices BEGIN
+  UPDATE account_updates SET holder=NULL, build=NULL WHERE account=OLD.account AND holder=OLD.id;
+END;
 CREATE INDEX IF NOT EXISTS routes_device ON routes(device);
 CREATE INDEX IF NOT EXISTS routes_issuer ON routes(issuer);
 CREATE INDEX IF NOT EXISTS ended_sessions_until ON ended_sessions(until);
@@ -190,6 +199,7 @@ struct RosterRow {
     services: String,
     sidebar: bool,
     session_last_used: Option<i64>,
+    build: Option<i64>,
 }
 
 struct RouteRef {
@@ -361,7 +371,7 @@ pub fn delete_account(path: &Path, origin: &str, external: &str) -> Result<()> {
         )?;
     }
     drop(identities);
-    // Foreign keys remove hosted routes, sync declarations, heads and all block states.
+    // Foreign keys remove hosted routes, update state, sync declarations, heads and all block states.
     let devices = tx.execute("DELETE FROM devices WHERE account=?", [&account])?;
     tx.execute("DELETE FROM identities WHERE account=?", [&account])?;
     tx.execute("DELETE FROM vaults WHERE account=?", [&account])?;
@@ -480,6 +490,9 @@ impl Store {
             "DELETE FROM devices WHERE temporaryUntil<=? OR sessionLastUsed<=?",
             params![time, session_cutoff(time)],
         )?;
+        if !fields.contains("build") {
+            db.execute_batch("ALTER TABLE devices ADD COLUMN build INTEGER")?;
+        }
         if fields.contains("web") {
             db.execute_batch(
                 "DELETE FROM devices WHERE web!=0; ALTER TABLE devices DROP COLUMN web;",
@@ -577,7 +590,7 @@ impl Store {
     fn roster(&self, account: &str, now_ms: i64) -> Result<Vec<RosterRow>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT id, publicKey, expires, approvedBy, manager, operator, blocked, \
-             services, keyBox IS NOT NULL AS sidebar, sessionLastUsed \
+             services, keyBox IS NOT NULL AS sidebar, sessionLastUsed, build \
              FROM devices WHERE account = ?1 AND (expires IS NULL OR expires > ?2) ORDER BY rowid",
         )?;
         let rows = stmt.query_map(params![account, now_ms], |row| {
@@ -592,6 +605,7 @@ impl Store {
                 services: row.get(7)?,
                 sidebar: row.get(8)?,
                 session_last_used: row.get(9)?,
+                build: row.get(10)?,
             })
         })?;
         let mut out = Vec::new();
@@ -795,6 +809,10 @@ impl Store {
             params![account, id, now()],
         )?;
         ensure(count == 1, 404)?;
+        self.db.execute(
+            "UPDATE account_updates SET holder=NULL, build=NULL WHERE account=? AND holder=?",
+            [account, id],
+        )?;
         self.db.execute(
             "DELETE FROM person_consents WHERE home=?1 OR issuer=?1",
             [id],
@@ -1172,7 +1190,13 @@ impl Store {
         let routes = self.routes(ctx, account)?;
         let mut devices = Vec::new();
         let mut sync_available = false;
-        for row in self.roster(account, now_ms)? {
+        let roster = self.roster(account, now_ms)?;
+        let mut map = Map::new();
+        if ctx.manager || ctx.operator {
+            map.insert("updates".into(), self.updates(ctx, account, &roster)?);
+            map.insert("people".into(), self.people(ctx, account)?);
+        }
+        for row in roster {
             if ctx.approved_by == Some(&row.id) && row.manager && row.sidebar && !row.blocked {
                 sync_available = true;
             }
@@ -1208,14 +1232,10 @@ impl Store {
             devices.push(device);
         }
 
-        let mut map = Map::new();
         map.insert("status".into(), json!("connected"));
         map.insert("manager".into(), json!(ctx.manager));
         map.insert("devices".into(), Value::Array(devices));
         map.insert("routes".into(), Value::Array(routes));
-        if ctx.manager || ctx.operator {
-            map.insert("people".into(), self.people(ctx, account)?);
-        }
         if sync_available
             && !ctx.operator
             && ctx.key_box.is_none()
