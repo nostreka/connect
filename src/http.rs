@@ -416,6 +416,11 @@ async fn respond(
         Reply::Json(v) if v.is_null() => StatusCode::NO_CONTENT.into_response(),
         Reply::Json(v) => send(serde_json::to_vec(&v)?, "application/json"),
         Reply::Created(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Reply::Revoked(instance) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"code":"revoked", "instance":instance})),
+        )
+            .into_response(),
         Reply::Binary(b) => send(b, OCTET),
         Reply::Snapshot(b, revision, epoch, sender, key) if binary => {
             let mut response = send(b, OCTET);

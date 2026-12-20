@@ -317,6 +317,7 @@ pub struct State {
 pub enum Reply {
     Json(Value),
     Created(Value),
+    Revoked(String),
     Binary(Vec<u8>),
     Snapshot(Vec<u8>, i64, i64, String, String),
     Wait(watch::Receiver<String>, i64),
@@ -399,10 +400,10 @@ impl State {
     fn expire(&mut self) {
         let time = now();
         self.tickets.expire(time);
-        // A tab may disappear without sending its final remove request.
+        // Retire idle sessions and temporary grants through the same removal path.
         // Retry on the next tick if the transaction or reconciliation fails.
         let _ = self.access(|s| {
-            for account in s.store.expire_temporary(time)? {
+            for account in s.store.expire_access(time)? {
                 if let Some(room) = s.rooms.get_mut(&account) {
                     room.reconcile(&s.store)?;
                     room.bump();
@@ -628,7 +629,14 @@ impl State {
         if action == "link" {
             return Ok(Reply::Created(self.store.link(&req.auth, body)?));
         }
-        let d = self.device(&req.auth)?;
+        let d = match self.device(&req.auth) {
+            // A sleeping client can miss the 4003 close. Only the directory's
+            // definitive rejection of a well-formed credential carries this signal.
+            Err(Error(401)) if action == "status" => {
+                return Ok(Reply::Revoked(self.instance.clone()));
+            }
+            result => result?,
+        };
         let account = d["account"].as_str().unwrap_or_default();
         if !account.is_empty()
             && !matches!(action, "revoke" | "remove" | "retire")

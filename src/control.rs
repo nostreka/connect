@@ -454,7 +454,11 @@ impl State {
                 ensure(grant.account == account, 403)?;
                 let room = self.rooms.get_mut(account).unwrap();
                 if kind == "open" {
-                    room.open(id, route, nonce, &grant)?;
+                    let background = match v.get("background") {
+                        None => false,
+                        Some(flag) => flag.as_bool().ok_or(Error(400))?,
+                    };
+                    room.open(id, route, nonce, &grant, &self.store, background)?;
                     self.busy.insert(account.to_owned());
                 } else {
                     room.accept(id, channel(v)?, route, nonce, &grant)?;
@@ -485,6 +489,17 @@ impl State {
                 }
                 ep.out
                     .event(json!({"type":"lease","challenge":challenge,"channels":granted}));
+            }
+            // A foreground request may reuse a direct, encrypted channel.
+            // Only its authenticated recipient can report this use.
+            "use" => {
+                if let Some(c) = room.channels.get(&channel(v)?)
+                    && c.device == id
+                    && c.accepted
+                    && live(&c.lease)
+                {
+                    self.store.record_use(&ep.device)?;
+                }
             }
             "signal" | "close" | "relay" => {
                 let key = channel(v)?;
@@ -551,7 +566,15 @@ impl Room {
         }
     }
 
-    fn open(&mut self, id: u64, route: &str, nonce: &str, g: &Grant) -> Result<()> {
+    fn open(
+        &mut self,
+        id: u64,
+        route: &str,
+        nonce: &str,
+        g: &Grant,
+        store: &Store,
+        background: bool,
+    ) -> Result<()> {
         let client = &self.clients[&id];
         ensure(
             g.side == "device"
@@ -620,6 +643,9 @@ impl Room {
             return refuse("overloaded");
         }
         let key = self.next_channel;
+        if !background {
+            store.record_use(&client.device)?;
+        }
         self.next_channel = key.checked_add(1).ok_or(Error(503))?;
         self.channels.insert(
             key,

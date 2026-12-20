@@ -83,6 +83,20 @@ impl State {
                     || room.legacy.contains_key(&hello.id)),
             429,
         )?;
+        if let Some(pair) = room.legacy.get(&hello.id) {
+            ensure(
+                if is_host {
+                    pair.host.is_none()
+                } else {
+                    pair.device.is_none()
+                },
+                409,
+            )?;
+        }
+        if !is_host && grant.service != "person" {
+            self.store.record_use(&grant.device)?;
+        }
+        let room = self.rooms.get_mut(&grant.account).unwrap();
         let pair = room.legacy.entry(hello.id.clone()).or_insert_with(|| Pair {
             host: None,
             device: None,
@@ -95,7 +109,6 @@ impl State {
         } else {
             &mut pair.device
         };
-        ensure(target.is_none(), 409)?;
         *target = Some(Side {
             nonce: hello.nonce,
             device: if is_host {
