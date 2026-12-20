@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Relay sealed notifications to APNs. Connect forwards each box unread.
+use crate::{
+    directory::Directory,
+    error::{Error, Result, ensure},
+    now, option,
+    store::{PushToken, encoded},
+    valid_id,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fs,
+    io::{self, Read},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::{Semaphore, mpsc};
+
+const KINDS: [&str; 7] = [
+    "question",
+    "approval",
+    "failed",
+    "finished",
+    "tet-message",
+    "tet-card",
+    "tet-reminder",
+];
+// Together with the longest conversation ID, the payload stays under the 4 KiB APNs limit.
+const MAX_BOX: usize = 3584;
+const MAX_CONVERSATION: usize = 128;
+// APNs rejects provider tokens older than an hour and refreshes more often than every 20 minutes.
+const BEARER_TTL: Duration = Duration::from_secs(45 * 60);
+const APPLE: [&str; 2] = [
+    "https://api.sandbox.push.apple.com",
+    "https://api.push.apple.com",
+];
+
+pub struct Notice {
+    kind: &'static str,
+    event: String,
+    conversation: String,
+    pub recipients: Vec<(String, String)>,
+}
+
+pub struct Delivery {
+    device: String,
+    token: String,
+    production: bool,
+    topic: String,
+    event: String,
+    payload: Vec<u8>,
+}
+
+// Visible ASCII without JSON escapes is safe in a header and keeps the payload size exact.
+fn label(v: &Value, max: usize) -> Result<String> {
+    v.as_str()
+        .filter(|s| {
+            (1..=max).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+        })
+        .map(str::to_owned)
+        .ok_or(Error(400))
+}
+
+impl Notice {
+    pub fn parse(v: &Value, max_recipients: usize) -> Result<Self> {
+        let kind = KINDS
+            .into_iter()
+            .find(|k| v["kind"] == *k)
+            .ok_or(Error(400))?;
+        let list = v["recipients"].as_array().ok_or(Error(400))?;
+        ensure(list.len() <= max_recipients, 400)?;
+        let mut seen = HashSet::with_capacity(list.len());
+        let mut recipients = Vec::with_capacity(list.len());
+        for r in list {
+            let device = r["device"]
+                .as_str()
+                .filter(|d| valid_id(d))
+                .ok_or(Error(400))?;
+            let sealed = r["box"]
+                .as_str()
+                .filter(|b| encoded(b, 16, MAX_BOX))
+                .ok_or(Error(400))?;
+            ensure(seen.insert(device), 400)?;
+            recipients.push((device.to_owned(), sealed.to_owned()));
+        }
+        Ok(Self {
+            kind,
+            event: label(&v["eventId"], 64)?,
+            conversation: label(&v["conversation"], MAX_CONVERSATION)?,
+            recipients,
+        })
+    }
+
+    pub fn delivery(&self, device: &str, target: PushToken, sealed: &str) -> Delivery {
+        Delivery {
+            device: device.to_owned(),
+            token: target.token,
+            production: target.production,
+            topic: target.topic,
+            event: self.event.clone(),
+            payload: payload(self.kind, &self.conversation, sealed),
+        }
+    }
+}
+
+// The phone's extension opens the box. Until then the alert shows generic copy.
+fn payload(kind: &str, conversation: &str, sealed: &str) -> Vec<u8> {
+    let title = if kind.starts_with("tet-") {
+        "Tet"
+    } else {
+        "Nostreka"
+    };
+    serde_json::to_vec(&json!({
+        "aps": {
+            "alert": {"title": title, "body": "Nowe powiadomienie"},
+            "mutable-content": 1,
+            "sound": "default",
+            "thread-id": conversation,
+        },
+        "box": sealed,
+        "kind": kind,
+    }))
+    .unwrap()
+}
+
+fn origin(production: bool) -> String {
+    let origin = APPLE[usize::from(production)].to_owned();
+    // Tests point each environment at a local fake APNs.
+    #[cfg(test)]
+    let origin = option(if production {
+        "CONNECT_TEST_APNS_PRODUCTION"
+    } else {
+        "CONNECT_TEST_APNS_DEVELOPMENT"
+    })
+    .unwrap_or(origin);
+    origin
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn apple_id(name: &str) -> io::Result<String> {
+    option(name)
+        .filter(|v| {
+            v.len() == 10
+                && v.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
+        .ok_or_else(|| invalid(&format!("Invalid {name}")))
+}
+
+pub struct Apns {
+    client: reqwest::Client,
+    key: EncodingKey,
+    header: Header,
+    team: String,
+    bearer: Mutex<Option<(Instant, String)>>,
+}
+
+impl Apns {
+    // Notifications stay off unless all three settings are present.
+    pub fn from_env() -> io::Result<Option<Self>> {
+        let names = [
+            "CONNECT_APNS_KEY_FILE",
+            "CONNECT_APNS_KEY_ID",
+            "CONNECT_APNS_TEAM_ID",
+        ];
+        match names.iter().filter(|n| option(n).is_some()).count() {
+            0 => return Ok(None),
+            3 => {}
+            _ => {
+                return Err(invalid(
+                    "Set CONNECT_APNS_KEY_FILE, CONNECT_APNS_KEY_ID and CONNECT_APNS_TEAM_ID together",
+                ));
+            }
+        }
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(apple_id(names[1])?);
+        let team = apple_id(names[2])?;
+        let mut pem = String::new();
+        fs::File::open(option(names[0]).unwrap())
+            .and_then(|file| file.take(8192).read_to_string(&mut pem))
+            .map_err(|_| invalid("Cannot read CONNECT_APNS_KEY_FILE"))?;
+        let body: String = pem
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("-----"))
+            .collect();
+        let der = STANDARD
+            .decode(body)
+            .map_err(|_| invalid("Invalid CONNECT_APNS_KEY_FILE"))?;
+        let apns = Self {
+            client: reqwest::Client::builder()
+                .http2_prior_knowledge()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(io::Error::other)?,
+            key: EncodingKey::from_ec_der(&der),
+            header,
+            team,
+            bearer: Mutex::new(None),
+        };
+        apns.bearer()
+            .map_err(|_| invalid("Invalid CONNECT_APNS_KEY_FILE"))?;
+        Ok(Some(apns))
+    }
+
+    fn bearer(&self) -> Result<String> {
+        let mut cached = self.bearer.lock().unwrap();
+        if let Some((at, token)) = cached.as_ref()
+            && at.elapsed() < BEARER_TTL
+        {
+            return Ok(token.clone());
+        }
+        let claims = json!({"iss": self.team, "iat": now() / 1000});
+        let token =
+            jsonwebtoken::encode(&self.header, &claims, &self.key).map_err(|_| Error(500))?;
+        *cached = Some((Instant::now(), token.clone()));
+        Ok(token)
+    }
+
+    async fn send(&self, d: Delivery, dir: &Directory) {
+        let Ok(bearer) = self.bearer() else {
+            eprintln!("Cannot sign the APNs provider token");
+            return;
+        };
+        let origin = origin(d.production);
+        let response = self
+            .client
+            .post(format!("{origin}/3/device/{}", d.token))
+            .header("authorization", format!("bearer {bearer}"))
+            .header("apns-topic", d.topic)
+            .header("apns-push-type", "alert")
+            .header("apns-priority", "10")
+            .header("apns-collapse-id", d.event)
+            .body(d.payload)
+            .send()
+            .await;
+        match response {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) if r.status() == reqwest::StatusCode::GONE => {
+                let (device, token) = (d.device, d.token);
+                let _ = dir
+                    .call(move |s| s.store.expire_push(&device, &token))
+                    .await;
+            }
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let body = r.bytes().await.unwrap_or_default();
+                let reason = serde_json::from_slice::<Value>(&body).unwrap_or_default()["reason"]
+                    .as_str()
+                    .filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    .unwrap_or_default()
+                    .to_owned();
+                eprintln!("APNs rejected a notification: {status} {reason}");
+            }
+            Err(e) => eprintln!("APNs request failed: {}", e.without_url()),
+        }
+    }
+}
+
+pub async fn run(apns: Apns, mut queue: mpsc::Receiver<Delivery>, dir: Directory) {
+    let apns = Arc::new(apns);
+    let slots = Arc::new(Semaphore::new(64));
+    while let Some(delivery) = queue.recv().await {
+        let Ok(slot) = slots.clone().acquire_owned().await else {
+            break;
+        };
+        let (apns, dir) = (apns.clone(), dir.clone());
+        tokio::spawn(async move {
+            apns.send(delivery, &dir).await;
+            drop(slot);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Catches a larger box or conversation cap pushing a payload past the 4 KiB APNs limit.
+    #[test]
+    fn largest_payload_fits_apns() {
+        let sealed = "A".repeat(MAX_BOX);
+        let conversation = "c".repeat(MAX_CONVERSATION);
+        for kind in KINDS {
+            assert!(payload(kind, &conversation, &sealed).len() <= 4096);
+        }
+    }
+}

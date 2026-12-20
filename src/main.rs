@@ -6,6 +6,7 @@ mod directory;
 mod error;
 mod http;
 mod legacy;
+mod push;
 mod quota;
 mod relay;
 mod store;
@@ -214,13 +215,15 @@ async fn start(
     let _lock = lock_directory(&dir)?;
     private_file(&path)?;
     let portal = option("CONNECT_AI_DIR").map(PathBuf::from);
-    let state = State::open(&path, origin.clone(), stun, allowed.clone(), limits).map_err(|e| {
-        if e.0 == 409 {
-            invalid("Check CONNECT_ORIGIN against the original trusted origin")
-        } else {
-            io::Error::other("Cannot open the Connect directory")
-        }
-    })?;
+    let apns = push::Apns::from_env()?;
+    let mut state =
+        State::open(&path, origin.clone(), stun, allowed.clone(), limits).map_err(|e| {
+            if e.0 == 409 {
+                invalid("Check CONNECT_ORIGIN against the original trusted origin")
+            } else {
+                io::Error::other("Cannot open the Connect directory")
+            }
+        })?;
     let mut config = json!({"issuer":issuer,"publishableKey":key,"wire":2,"fleet":1,"instance":state.instance,
         "salt":state.salt,"maxFrame":relay::MAX_FRAME,"features":["control","binary","sync2"]});
     if portal.is_some() {
@@ -230,8 +233,13 @@ async fn start(
         config["restricted"] = json!(true);
     }
     let assets = assets::Assets::load(portal.as_deref(), &origin, &issuer, &config)?;
+    let (queue, deliveries) = tokio::sync::mpsc::channel(1024);
+    state.push = apns.is_some().then_some(queue);
     let directory = Directory::spawn(state, &path)
         .map_err(|_| io::Error::other("Cannot start directory workers"))?;
+    if let Some(apns) = apns {
+        tokio::spawn(push::run(apns, deliveries, directory.clone()));
+    }
     let app = http::App::new(
         origin.clone(),
         proxy,

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
-import { createECDH, createHash, randomBytes } from "node:crypto";
+import { createECDH, createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto";
+import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http2";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
@@ -1517,4 +1519,116 @@ test("manage service opens over host/tet control sockets, revokes independently,
   assert.deepEqual((await workerEp.event("lease")).channels, [hostCh]);
   tetEp.send({ type: "lease", channels: [manageTetCh], challenge: "manage-tet-check" });
   assert.deepEqual((await tetEp.event("lease")).channels, [manageTetCh]);
+});
+
+// A local HTTP/2 stand-in for one APNs environment.
+async function fakeApns(t, reply = () => [200, ""]) {
+  const requests = [], waiters = [];
+  const server = createServer();
+  server.on("stream", (stream, headers) => {
+    const chunks = [];
+    stream.on("data", chunk => chunks.push(chunk));
+    stream.on("end", () => {
+      const request = { headers, body: Buffer.concat(chunks).toString() };
+      const [status, body] = reply(request);
+      stream.respond({ ":status": status, "content-type": "application/json" });
+      stream.end(body);
+      if (waiters.length) waiters.shift()(request);
+      else requests.push(request);
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  return {
+    requests,
+    origin: `http://127.0.0.1:${server.address().port}`,
+    next: () => requests.length ? Promise.resolve(requests.shift()) : new Promise(r => waiters.push(r)),
+  };
+}
+
+// Catches a push sent without a live route from the sender, to the wrong APNs
+// environment, without the provider token, collapse ID or generic alert, a
+// token kept after APNs reports it gone, or a notify that closes an operator
+// on an installation without APNs.
+test("notify relays sealed boxes to APNs over live routes and forgets gone tokens", { timeout: 20000 }, async t => {
+  const gone = "ab".repeat(32);
+  const development = await fakeApns(t);
+  const production = await fakeApns(t, ({ headers }) =>
+    headers[":path"].endsWith(gone) ? [410, JSON.stringify({ reason: "Unregistered" })] : [200, ""]);
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const dir = mkdtempSync(join(tmpdir(), "connect-apns-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const keyFile = join(dir, "AuthKey.p8");
+  writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }));
+  const srv = await start(t, { limits: {
+    CONNECT_APNS_KEY_FILE: keyFile, CONNECT_APNS_KEY_ID: "KEY1234567", CONNECT_APNS_TEAM_ID: "2EWK24Z876",
+    CONNECT_TEST_APNS_PRODUCTION: production.origin, CONNECT_TEST_APNS_DEVELOPMENT: development.origin,
+  } });
+  const { owner, operator } = await enrolled(srv);
+  const jwt = srv.token();
+  const phone = await linkDevice(srv, jwt), stranger = await linkDevice(srv, jwt);
+  const revoked = makeGrant(operator.id, stranger.id, "host");
+  assert.equal((await post(srv, "approve", owner.token, { id: phone.id, session: true,
+    routes: [makeGrant(operator.id, phone.id, "tet").grant] })).status, 204);
+  assert.equal((await post(srv, "approve", owner.token, { id: stranger.id, routes: [revoked.grant] })).status, 204);
+  assert.equal((await post(srv, "revoke", owner.token, { id: revoked.id })).status, 204);
+
+  const push = (device, method, body) => fetch(srv.origin + "/v1/push", { method,
+    headers: { Authorization: `Bearer ${device.token}`, ...(body && { "Content-Type": "application/json" }) },
+    body: body && JSON.stringify(body) });
+  const register = (token, environment) => ({ token, environment, bundleId: "com.nostreka.ai" });
+  assert.equal((await push(owner, "POST", register(opaque(), "production"))).status, 404);
+  assert.equal((await push(owner, "PUT", register("ab", "production"))).status, 400);
+  assert.equal((await push(owner, "PUT", register("cd".repeat(32), "production"))).status, 204);
+  assert.equal((await push(owner, "DELETE")).status, 204);
+  assert.equal((await push(owner, "PUT", register("ef".repeat(32), "development"))).status, 204);
+  assert.equal((await push(phone, "PUT", register(gone, "production"))).status, 204);
+  assert.equal((await push(stranger, "PUT", register("12".repeat(32), "production"))).status, 204);
+
+  const op = await control(t, srv, operator, ["host", "tet"]);
+  const box = opaque(512);
+  op.send({ type: "notify", eventId: "event-1", kind: "tet-message", conversation: "conversation-1",
+    recipients: [owner, phone, stranger].map(({ id }) => ({ device: id, box })) });
+  const [toOwner, toPhone] = await Promise.all([development.next(), production.next()]);
+  assert.equal(toOwner.headers[":method"], "POST");
+  assert.equal(toOwner.headers[":path"], "/3/device/" + "ef".repeat(32));
+  assert.equal(toPhone.headers[":path"], "/3/device/" + gone);
+  for (const [name, value] of Object.entries({ "apns-topic": "com.nostreka.ai", "apns-push-type": "alert",
+    "apns-priority": "10", "apns-collapse-id": "event-1" })) assert.equal(toOwner.headers[name], value);
+  const [header, claims, signature] = toOwner.headers.authorization.replace(/^bearer /, "").split(".");
+  assert.ok(verify("sha256", Buffer.from(header + "." + claims), { key: publicKey, dsaEncoding: "ieee-p1363" },
+    Buffer.from(signature, "base64url")));
+  assert.equal(JSON.parse(Buffer.from(header, "base64url")).kid, "KEY1234567");
+  const { iss, iat } = JSON.parse(Buffer.from(claims, "base64url"));
+  assert.equal(iss, "2EWK24Z876");
+  assert.ok(Math.abs(iat - Date.now() / 1000) < 60);
+  assert.deepEqual(JSON.parse(toOwner.body), {
+    aps: { alert: { title: "Tet", body: "Nowe powiadomienie" }, "mutable-content": 1, sound: "default",
+      "thread-id": "conversation-1" },
+    box, kind: "tet-message",
+  });
+
+  const db = new DatabaseSync(join(srv.data, "connect.sqlite"), { readOnly: true });
+  t.after(() => db.close());
+  const holds = id => db.prepare("SELECT 1 FROM push_tokens WHERE device=?").get(id) !== undefined;
+  for (let i = 0; holds(phone.id) && i < 50; i++) await delay(100);
+  assert.equal(holds(phone.id), false);
+  assert.equal(holds(stranger.id), true);
+
+  // The revoked recipient and the forgotten token get nothing, the owner still does.
+  op.send({ type: "notify", eventId: "event-2", kind: "question", conversation: "conversation-2",
+    recipients: [stranger, phone, owner].map(({ id }) => ({ device: id, box })) });
+  assert.equal(JSON.parse((await development.next()).body).aps.alert.title, "Nostreka");
+  assert.equal(production.requests.length, 0);
+  op.send({ type: "notify", eventId: "event-3", kind: "chat", conversation: "conversation-3", recipients: [] });
+  assert.equal(await op.closed(), 4000);
+
+  const disabled = await start(t);
+  const other = await enrolled(disabled);
+  const unconfigured = await control(t, disabled, other.operator, ["host"]);
+  unconfigured.send({ type: "notify", eventId: "event-4", kind: "failed", conversation: "conversation-4",
+    recipients: [{ device: other.owner.id, box }] });
+  unconfigured.send({ type: "lease", channels: [], challenge: "still-open" });
+  assert.equal((await unconfigured.event("lease")).challenge, "still-open");
 });

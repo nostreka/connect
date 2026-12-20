@@ -1406,3 +1406,151 @@ fn manage_service_grants_and_boundaries() -> Result<()> {
     assert_eq!(active_services, vec!["host"]);
     Ok(())
 }
+
+// Catches a push token that outlives its device, block or session, a second
+// device keeping a taken-over token, or a recipient reached without a live
+// host or Tet route from the sending operator.
+#[test]
+fn push_tokens_follow_devices_and_live_routes() -> Result<()> {
+    let mut store = Store::open(Path::new(":memory:"), None)?;
+    let t = now();
+    let owner = link_identified(&mut store, "one", json!({}), t);
+    call(&mut store, &owner, "start", json!({}))?;
+    let host = link_identified(
+        &mut store,
+        "one",
+        json!({ "operator": true, "services": ["host", "tet"] }),
+        t,
+    );
+    let other = link_identified(
+        &mut store,
+        "one",
+        json!({ "operator": true, "services": ["host", "storage"] }),
+        t,
+    );
+    for op in [&host, &other] {
+        call(
+            &mut store,
+            &owner,
+            "approve",
+            json!({ "id": op.id, "trustOperator": true }),
+        )?;
+    }
+    let route = make_route(&host.id, &owner.id, "host");
+    call(&mut store, &owner, "grant", route.clone())?;
+    call(
+        &mut store,
+        &owner,
+        "grant",
+        make_route(&other.id, &owner.id, "storage"),
+    )?;
+    let register = |store: &Store, dev: &Dev, body: Value| {
+        store.register_push(&store.device(&dev.auth)?, &body)
+    };
+    let held = |store: &Store, dev: &Dev| -> Result<i64> {
+        Ok(store.db.query_row(
+            "SELECT COUNT(*) FROM push_tokens WHERE device=?",
+            [&dev.id],
+            |r| r.get(0),
+        )?)
+    };
+    let first = "AB".repeat(32);
+    let body =
+        json!({ "token": first, "environment": "production", "bundleId": "com.nostreka.ai" });
+    for (key, value) in [
+        ("token", json!("zz".repeat(32))),
+        ("token", json!("ab")),
+        ("environment", json!("sandbox")),
+        ("bundleId", json!("com/nostreka")),
+        ("extra", json!(true)),
+    ] {
+        let mut bad = body.clone();
+        bad[key] = value;
+        assert_eq!(register(&store, &owner, bad).unwrap_err().0, 400);
+    }
+    register(&store, &owner, body.clone())?;
+    let target = store.push_target(&host.id, &owner.id)?.unwrap();
+    assert_eq!(target.token, first.to_ascii_lowercase());
+    assert!(target.production);
+    assert_eq!(target.topic, "com.nostreka.ai");
+
+    // A replacement keeps one row per device. A device taking over a token removes the older holder.
+    let second = "cd".repeat(32);
+    register(
+        &store,
+        &owner,
+        json!({ "token": second, "environment": "development", "bundleId": "com.nostreka.dev" }),
+    )?;
+    let target = store.push_target(&host.id, &owner.id)?.unwrap();
+    assert_eq!(
+        (target.token.as_str(), target.production),
+        (second.as_str(), false)
+    );
+    assert_eq!(held(&store, &owner)?, 1);
+    let phone = link_identified(&mut store, "one", json!({}), t);
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({ "id": phone.id, "session": true, "routes": [make_route(&host.id, &phone.id, "tet")] }),
+    )?;
+    register(
+        &store,
+        &phone,
+        json!({ "token": second, "environment": "development", "bundleId": "com.nostreka.ai" }),
+    )?;
+    assert_eq!(held(&store, &owner)?, 0);
+    register(&store, &owner, body.clone())?;
+
+    // Only the route host may notify, and only over a host or Tet route, not storage.
+    assert!(store.push_target(&other.id, &owner.id)?.is_none());
+    assert!(store.push_target(&host.id, &phone.id)?.is_some());
+
+    // APNs expiry leaves a newer registration alone.
+    store.expire_push(&owner.id, &second)?;
+    assert_eq!(held(&store, &owner)?, 1);
+    store.expire_push(&owner.id, &first.to_ascii_lowercase())?;
+    assert_eq!(held(&store, &owner)?, 0);
+    register(&store, &owner, body.clone())?;
+
+    // A pending route stops delivery and a block drops the token.
+    call(&mut store, &owner, "revoke", json!({ "id": route["id"] }))?;
+    assert!(store.push_target(&host.id, &owner.id)?.is_none());
+    let tablet = link_identified(&mut store, "one", json!({}), t);
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({ "id": tablet.id, "routes": [make_route(&host.id, &tablet.id, "host")] }),
+    )?;
+    register(
+        &store,
+        &tablet,
+        json!({ "token": "ef".repeat(32), "environment": "production", "bundleId": "com.nostreka.ai" }),
+    )?;
+    store.block(&digest("one"), &tablet.id)?;
+    assert!(store.push_target(&host.id, &tablet.id)?.is_none());
+    assert_eq!(held(&store, &tablet)?, 0);
+
+    // Removing the device or expiring its session deletes the token.
+    let laptop = link_identified(&mut store, "one", json!({}), t);
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({ "id": laptop.id, "routes": [make_route(&host.id, &laptop.id, "host")] }),
+    )?;
+    register(
+        &store,
+        &laptop,
+        json!({ "token": "01".repeat(32), "environment": "production", "bundleId": "com.nostreka.ai" }),
+    )?;
+    call(&mut store, &owner, "remove", json!({ "id": laptop.id }))?;
+    assert_eq!(held(&store, &laptop)?, 0);
+    store.expire_access(t + 31 * 24 * 3_600_000)?;
+    assert_eq!(held(&store, &phone)?, 0);
+    assert_eq!(held(&store, &owner)?, 1);
+    store.unregister_push(&store.device(&owner.auth)?)?;
+    assert_eq!(held(&store, &owner)?, 0);
+    Ok(())
+}
