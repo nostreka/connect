@@ -256,10 +256,14 @@ async fn start(
         "Connect listening on port {}",
         listener.local_addr()?.port()
     );
+    let restart = app.restart.clone();
     tokio::select! {
         result = http::serve(listener, app) => result,
         _ = stop => {
-            directory.call(|s| {
+            // Each upgrade holds a receiver through unregister and the final close frame.
+            restart.send_replace(true);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), restart.closed()).await;
+            directory.wait_call(|s| {
                 s.release();
                 Ok(())
             }).await.map_err(|_| io::Error::other("Directory is busy"))?;

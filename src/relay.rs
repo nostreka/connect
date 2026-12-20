@@ -312,20 +312,9 @@ impl Session {
     }
 }
 
-async fn connected(
-    socket: &mut WebSocket,
-    dir: &Directory,
-    kind: &str,
-    out: Outbox,
-) -> Result<Session> {
-    // Once the directory accepts a registration, always take ownership of
-    // the session so disconnect can unregister it, even under writer load.
-    let Ok(Some(Ok(Message::Text(first)))) = timeout(Duration::from_secs(5), socket.recv()).await
-    else {
-        return Err(Error(400));
-    };
+async fn connected(first: &str, dir: &Directory, kind: &str, out: Outbox) -> Result<Session> {
     ensure(first.len() <= 512, 400)?;
-    let v: Value = serde_json::from_str(&first)?;
+    let v: Value = serde_json::from_str(first)?;
     match kind {
         "legacy" => dir.call(move |state| state.legacy(&v, out)).await,
         "control" => dir.call(move |state| state.connect(&v, out, false)).await,
@@ -341,6 +330,7 @@ async fn serve(
     shared: Arc<Semaphore>,
     out: Outbox,
     mut inbox: Inbox,
+    restart: &mut watch::Receiver<bool>,
 ) -> u16 {
     let (mut writer, mut reader) = socket.split();
     let mut events = match &mut session {
@@ -449,6 +439,7 @@ async fn serve(
     };
     let code = tokio::select! {
         biased;
+        _ = restart.changed() => 1012,
         _ = inbox.stop.changed() => *inbox.stop.borrow(),
         code = read => code,
         code = send => code,
@@ -466,14 +457,29 @@ pub async fn run(
     kind: &str,
     shared: Arc<Semaphore>,
     permit: OwnedSemaphorePermit,
+    mut restart: watch::Receiver<bool>,
 ) {
     let (out, inbox) = Outbox::new(kind == "control");
-    let auth = connected(&mut socket, &dir, kind, out.clone()).await;
+    // Only interrupt the first read. Once registration starts we must take
+    // ownership of the session so disconnect can unregister it.
+    let auth = tokio::select! {
+        biased;
+        _ = restart.changed() => None,
+        first = timeout(Duration::from_secs(5), socket.recv()) => {
+            Some(match first {
+                Ok(Some(Ok(Message::Text(text)))) => connected(&text, &dir, kind, out.clone()).await,
+                _ => Err(Error(400)),
+            })
+        }
+    };
     drop(permit);
     let code = match auth {
-        Ok(session) => serve(&mut socket, session, dir, shared, out, inbox).await,
-        Err(Error(409)) => 4009,
-        Err(Error(429 | 503)) => 4008,
+        None => 1012,
+        Some(Ok(session)) => {
+            serve(&mut socket, session, dir, shared, out, inbox, &mut restart).await
+        }
+        Some(Err(Error(409))) => 4009,
+        Some(Err(Error(429 | 503))) => 4008,
         _ => 4003,
     };
     // Tungstenite queues the reply to a peer-initiated close itself. Sending

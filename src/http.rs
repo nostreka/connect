@@ -35,7 +35,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::timeout,
 };
 
@@ -94,6 +94,7 @@ pub struct App {
     handshake: Arc<Semaphore>,
     legacy: Arc<Semaphore>,
     sockets: Arc<Semaphore>,
+    pub restart: watch::Sender<bool>,
     relay_space: Arc<Semaphore>,
     requests: Arc<Semaphore>,
     access: Arc<Semaphore>,
@@ -132,6 +133,7 @@ impl App {
             }),
             handshake: Arc::new(Semaphore::new(512)),
             legacy: Arc::new(Semaphore::new(1024)),
+            restart: watch::Sender::new(false),
             sockets: Arc::new(Semaphore::new(16_384)),
             relay_space: Arc::new(Semaphore::new(64 * MIB)),
             requests: Arc::new(Semaphore::new(512)),
@@ -184,6 +186,8 @@ impl App {
                     || header(&parts.headers, "origin") == self.origin,
                 403,
             )?;
+            let restart = self.restart.subscribe();
+            ensure(!*restart.borrow(), 503)?;
             let slot = acquire(&self.sockets)?;
             let old = if kind == "legacy" {
                 Some(acquire(&self.legacy)?)
@@ -204,7 +208,7 @@ impl App {
                 .max_frame_size(relay::MAX_FRAME)
                 .on_upgrade(move |socket| async move {
                     let _slots = (slot, old);
-                    relay::run(socket, dir, kind, space, pending).await;
+                    relay::run(socket, dir, kind, space, pending, restart).await;
                 }));
         }
         let push = path == "/v1/push";
