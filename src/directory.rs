@@ -580,6 +580,14 @@ impl State {
             }
             let room = self.room(account)?;
             room.routes(&mut result["routes"]);
+            if let Some(holder) = result
+                .get_mut("updates")
+                .and_then(|u| u.get_mut("holder"))
+                .and_then(Value::as_object_mut)
+                && let Some(id) = holder.get("id").and_then(Value::as_str)
+            {
+                holder.insert("online".into(), json!(room.online(id)));
+            }
             result["version"] = json!(*room.directory(d["operator"] == 1).borrow());
             let mut devices = result["devices"].take();
             for device in devices

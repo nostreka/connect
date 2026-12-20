@@ -1,11 +1,37 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
 
+#[derive(Clone, serde::Serialize)]
+struct Failure {
+    build: i64,
+    device: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for Failure {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Build(i64),
+            Detailed { build: i64, device: Option<String> },
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::Build(build) => Ok(Self {
+                build,
+                device: None,
+            }),
+            Raw::Detailed { build, device } => Ok(Self { build, device }),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Updates {
     holder: Option<String>,
     build: Option<i64>,
-    failed: Vec<i64>,
+    failed: Vec<Failure>,
 }
 
 impl Store {
@@ -52,7 +78,7 @@ impl Store {
                     return Ok(false);
                 }
                 ensure(
-                    state.holder.is_none() && !state.failed.contains(&build),
+                    state.holder.is_none() && !state.failed.iter().any(|f| f.build == build),
                     409,
                 )?;
                 self.db.execute(
@@ -69,7 +95,10 @@ impl Store {
                 ensure(holder == ctx.id, 403)?;
                 ensure(held, 409)?;
                 if body["op"] == "fail" {
-                    state.failed.push(build);
+                    state.failed.push(Failure {
+                        build,
+                        device: Some(ctx.id.to_owned()),
+                    });
                 }
                 self.db.execute(
                     "UPDATE account_updates SET holder=NULL,build=NULL,failed=? WHERE account=?",
@@ -88,12 +117,14 @@ impl Store {
         roster: &[RosterRow],
     ) -> Result<Value> {
         let state = self.account_updates(account)?;
-        let mut result = json!({"busy": state.holder.is_some(), "failedBuilds": state.failed});
+        let failed_builds: Vec<i64> = state.failed.iter().map(|f| f.build).collect();
+        let mut result = json!({"busy": state.holder.is_some(), "failedBuilds": failed_builds});
         let services: Vec<String> = serde_json::from_str(ctx.services)?;
         if ctx.manager || services.iter().any(|s| s == "tet") {
             result["holder"] = state
                 .holder
                 .map_or(Value::Null, |id| json!({"id": id, "build": state.build}));
+            result["failures"] = json!(state.failed);
             let mut builds = Map::new();
             for row in roster {
                 if row.operator && !row.blocked && row.expires.is_none() {
