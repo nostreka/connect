@@ -526,9 +526,9 @@ async function control(t, srv, device, services = [], extra = {}) {
   return connection;
 }
 
-async function openChannel(device, operator, route) {
+async function openChannel(device, operator, route, extra = {}) {
   const nonce = opaque();
-  device.send({ type: "open", id: route.id, token: route.b, nonce, wire: 2 });
+  device.send({ type: "open", id: route.id, token: route.b, nonce, wire: 2, ...extra });
   const { channel, request } = await device.event("pending");
   assert.equal(request, nonce);
   assert.equal((await operator.event("open")).channel, channel);
@@ -745,8 +745,10 @@ test("blocking shuts down live v1/v2 and waits for sidebar rotation", { timeout:
   const standby = (await post(srv, "/v2/attach", client.token)).json;
   device.send({ type: "ticket" });
   const queued = await device.event("ticket");
-  const a = dialWs(t, srv.origin, { id: tet.id, token: tet.a, nonce: opaque() });
+  // Wait for the operator's legacy notification before answering on its v1 socket.
   const b = dialWs(t, srv.origin, { id: tet.id, token: tet.b, nonce: opaque() });
+  assert.equal((await op.event("legacy")).id, tet.id);
+  const a = dialWs(t, srv.origin, { id: tet.id, token: tet.a, nonce: opaque() });
   await Promise.all([a.next(), b.next()]);
   assert.deepEqual((await post(srv, "fleet", jwt)).json.devices, [
     { id: owner.id, online: false, blocked: false },
@@ -904,6 +906,130 @@ test("temporary edits require a live Tet route and close with it", async t => {
   assert.equal((await post(srv, "revoke", tab.token, { id: contact.id })).status, 204);
   for (const ep of [device, host]) assert.equal((await ep.event("closed")).channel, channel);
   assert.equal((await grant(makeGrant(operator.id, tab.id, "guidance"), contact.id)).status, 403);
+});
+
+// Polls, background navigation and leases must not save an abandoned tab or expire an active conversation.
+test("session use slides the idle limit and expiry withdraws every route", { timeout: 15000 }, async t => {
+  const idle = 3000;
+  const srv = await start(t, { limits: { CONNECT_TEST_SESSION_IDLE_MS: String(idle) } });
+  const { owner, operator } = await enrolled(srv);
+  const jwt = srv.token();
+  const op = await control(t, srv, operator, ["host", "tet"]);
+  const status = async device => (await post(srv, "status", device.token)).json;
+  const roster = async () => (await status(owner)).devices;
+  const desktop = await linkDevice(srv, jwt);
+  assert.equal((await post(srv, "approve", owner.token, { id: desktop.id,
+    routes: [makeGrant(operator.id, desktop.id, "host").grant] })).status, 204);
+  const session = async () => {
+    const client = await linkDevice(srv, jwt);
+    const routes = ["host", "tet"].map(service => makeGrant(operator.id, client.id, service));
+    assert.equal((await post(srv, "approve", owner.token, { id: client.id, session: true,
+      routes: routes.map(r => r.grant) })).status, 204);
+    const me = (await status(client)).devices[0];
+    assert.equal(me.session, true);
+    assert.ok(me.lastUsed > 0);
+    return { client, routes, approved: me.lastUsed, socket: await control(t, srv, client, [], { web: true }) };
+  };
+  const active = await session(), tab = await session();
+  const background = await openChannel(tab.socket, op, tab.routes[0], { background: true });
+  const channel = await openChannel(active.socket, op, active.routes[0]);
+  assert.ok((await status(active.client)).devices[0].lastUsed > active.approved);
+  op.send({ type: "use", channel: background });
+  tab.socket.send({ type: "use", channel }); // another recipient's channel
+  const data = await relay(t, srv, tab.socket);
+  const standby = (await post(srv, "/v2/attach", tab.client.token)).json;
+  for (let i = 0; i < 3; i++) {
+    await delay(700);
+    active.socket.send({ type: "use", channel });
+    op.send({ type: "lease", channels: [channel, background], challenge: "renew" });
+    assert.deepEqual((await op.event("lease")).channels, [channel, background]);
+    assert.equal((await status(tab.client)).devices[0].lastUsed, tab.approved);
+  }
+  assert.equal(await tab.socket.closed(), 4003);
+  assert.equal(await data.closed(), 4003);
+  assert.equal((await op.event("closed")).reason, "revoked");
+  assert.ok(Date.now() >= active.approved + idle);
+  assert.equal((await status(active.client)).status, "connected");
+  const gone = await post(srv, "status", tab.client.token);
+  assert.equal(gone.status, 401);
+  assert.deepEqual(gone.json, { code: "revoked", instance: standby.instance });
+  assert.equal((await post(srv, "status", "invalid")).json, null);
+  assert.equal(await dialWs(t, srv.origin, standby, "/v2/control").closed(), 4003);
+  const devices = await roster();
+  assert.equal(devices.some(d => d.id === tab.client.id), false);
+  for (const { id } of [owner, operator, desktop]) assert.equal(devices.find(d => d.id === id).session, undefined);
+  const pending = (await status(operator)).routes.filter(r => r.device === tab.client.id);
+  assert.equal(pending.length, 2);
+  assert.ok(pending.every(r => r.pending && !r.box));
+  for (const { id, b } of tab.routes) {
+    assert.equal(await dialWs(t, srv.origin, { id, token: b, nonce: opaque() }).closed(), 4003);
+    assert.equal((await post(srv, "retire", operator.token, { id })).status, 204);
+  }
+  assert.equal((await status(operator)).routes.some(r => r.device === tab.client.id), false);
+});
+
+// A session must stay a content-only recipient even after later grants and legacy connections.
+test("session approval excludes elevated roles and only recipient route requests count", async t => {
+  const srv = await start(t);
+  const { owner, operator } = await enrolled(srv);
+  const client = await linkDevice(srv, srv.token());
+  const approve = extra => post(srv, "approve", owner.token, { id: client.id, session: true, ...extra });
+  const host = makeGrant(operator.id, client.id, "host");
+  for (const extra of [{ manager: true }, { key: opaque(64) }, { temporary: true }, { trustOperator: true }]) {
+    assert.equal((await approve({ routes: [host.grant], ...extra })).status, 403);
+  }
+  assert.equal((await approve({ session: "web" })).status, 400);
+  assert.equal((await approve({ routes: [] })).status, 204);
+  const grant = route => post(srv, "grant", owner.token, route.grant);
+  assert.equal((await grant(host)).status, 204);
+  assert.equal((await grant(makeGrant(operator.id, client.id, "manage"))).status, 403);
+  assert.equal((await post(srv, "start", owner.token, { key: opaque(64), box: opaque(128) })).status, 204);
+  assert.equal((await post(srv, "approve", owner.token, { id: client.id, epoch: 1, revision: 1,
+    key: opaque(64), box: opaque(128) })).status, 409);
+  const state = async () => (await post(srv, "status", client.token)).json;
+  const before = await state();
+  assert.ok(!before.syncAvailable);
+  const dial = token => dialWs(t, srv.origin, { id: host.id, token, nonce: opaque() });
+  const op = dial(host.a);
+  await op.ready;
+  assert.equal(await dial(opaque()).closed(), 4003);
+  assert.equal((await state()).devices[0].lastUsed, before.devices[0].lastUsed);
+  const device = dial(host.b);
+  await device.next();
+  assert.ok((await state()).devices[0].lastUsed > before.devices[0].lastUsed);
+  assert.equal((await post(srv, "remove", client.token, { id: client.id })).status, 204);
+  assert.equal(await device.closed(), 4003);
+  assert.equal((await state()).code, "revoked");
+});
+
+// The one-time cleanup must leave installed devices and still-live temporary grants alone.
+test("session migration removes only old temporary approvals with no live routes", async t => {
+  const srv = await start(t);
+  const { owner, operator } = await enrolled(srv);
+  const enroll = async temporary => {
+    const device = await linkDevice(srv, srv.token());
+    const route = makeGrant(operator.id, device.id, "host");
+    assert.equal((await post(srv, "approve", owner.token, { id: device.id, temporary, routes: [route.grant] })).status, 204);
+    return { device, route };
+  };
+  const desktop = await enroll(false), expired = await enroll(true), live = await enroll(true);
+  await srv.stop();
+  const db = new DatabaseSync(join(srv.data, "connect.sqlite"));
+  db.exec("DROP INDEX sessions; ALTER TABLE devices DROP COLUMN sessionLastUsed;");
+  db.prepare("DELETE FROM routes WHERE id=?").run(desktop.route.id);
+  db.prepare("UPDATE routes SET temporaryUntil=1 WHERE id=?").run(expired.route.id);
+  db.close();
+  const opts = { data: srv.data, port: new URL(srv.origin).port };
+  const migrated = await start(t, opts);
+  const status = (srv, device) => post(srv, "status", device.token);
+  assert.equal((await status(migrated, expired.device)).status, 401);
+  for (const { device } of [desktop, live]) assert.equal((await status(migrated, device)).status, 200);
+  assert.equal((await post(migrated, "revoke", owner.token, { id: live.route.id })).status, 204);
+  await migrated.stop();
+  const again = await start(t, opts);
+  assert.equal((await status(again, live.device)).status, 200);
+  const pending = (await status(again, operator)).json.routes.find(r => r.id === expired.route.id);
+  assert.ok(pending.pending && !pending.box);
 });
 
 // A killed tab must not occupy a device slot or keep forwarding after its 30-minute grant.

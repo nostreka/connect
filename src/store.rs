@@ -22,6 +22,15 @@ pub(crate) const SERVICES: &[&str] = &["host", "tet", "tools", "storage"];
 const LINK_TTL_MS: i64 = 10 * 60 * 1000;
 const TEMPORARY_TTL_MS: i64 = 30 * 60 * 1000;
 
+fn session_cutoff(time: i64) -> i64 {
+    let idle_ms = 30 * 24 * 60 * 60 * 1000_i64;
+    #[cfg(test)]
+    let idle_ms = crate::option("CONNECT_TEST_SESSION_IDLE_MS")
+        .map(|s| s.parse::<i64>().expect("invalid test session idle limit"))
+        .unwrap_or(idle_ms);
+    time - idle_ms
+}
+
 const PRAGMAS: &str = "
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -41,7 +50,7 @@ CREATE TABLE IF NOT EXISTS devices (
   expires INTEGER, account TEXT, manager INTEGER NOT NULL DEFAULT 0,
   operator INTEGER NOT NULL DEFAULT 0, services TEXT NOT NULL DEFAULT '[]',
   blocked INTEGER NOT NULL DEFAULT 0, temporaryUntil INTEGER,
-  approvedBy TEXT, keyBox TEXT, keySender TEXT
+  approvedBy TEXT, keyBox TEXT, keySender TEXT, sessionLastUsed INTEGER
 );
 CREATE INDEX IF NOT EXISTS membership ON devices(account);
 CREATE INDEX IF NOT EXISTS pending ON devices(expires);
@@ -79,7 +88,7 @@ CREATE INDEX IF NOT EXISTS ended_sessions_until ON ended_sessions(until);
 ";
 
 const DEVICE_COLUMNS: &str = "id, auth, publicKey, expires, account, manager, operator, \
-    approvedBy, keyBox, keySender, services";
+    approvedBy, keyBox, keySender, services, sessionLastUsed IS NOT NULL";
 
 struct DeviceRow {
     id: String,
@@ -93,6 +102,7 @@ struct DeviceRow {
     key_box: Option<String>,
     key_sender: Option<String>,
     services: String,
+    session: bool,
 }
 
 impl DeviceRow {
@@ -109,6 +119,7 @@ impl DeviceRow {
             key_box: row.get(8)?,
             key_sender: row.get(9)?,
             services: row.get(10)?,
+            session: row.get(11)?,
         })
     }
 
@@ -177,6 +188,7 @@ struct RosterRow {
     blocked: bool,
     services: String,
     sidebar: bool,
+    session_last_used: Option<i64>,
 }
 
 struct RouteRef {
@@ -446,7 +458,27 @@ impl Store {
             CREATE INDEX IF NOT EXISTS temporary_routes ON routes(temporaryUntil)
             WHERE temporaryUntil IS NOT NULL AND pending=0",
         )?;
-        db.execute("DELETE FROM devices WHERE temporaryUntil<=?", [now()])?;
+        let time = now();
+        if !fields.contains("sessionLastUsed") {
+            db.execute_batch("ALTER TABLE devices ADD COLUMN sessionLastUsed INTEGER")?;
+            // Only a temporary approval identifies an old tab. An installed
+            // client can also have no routes, or only pending withdrawals.
+            db.execute(
+                "DELETE FROM devices WHERE temporaryUntil IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM routes WHERE device=devices.id AND pending=0
+                    AND (temporaryUntil IS NULL OR temporaryUntil>?)
+                )",
+                [time],
+            )?;
+        }
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS sessions ON devices(sessionLastUsed)
+             WHERE sessionLastUsed IS NOT NULL",
+        )?;
+        db.execute(
+            "DELETE FROM devices WHERE temporaryUntil<=? OR sessionLastUsed<=?",
+            params![time, session_cutoff(time)],
+        )?;
         if fields.contains("web") {
             db.execute_batch(
                 "DELETE FROM devices WHERE web!=0; ALTER TABLE devices DROP COLUMN web;",
@@ -544,7 +576,7 @@ impl Store {
     fn roster(&self, account: &str, now_ms: i64) -> Result<Vec<RosterRow>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT id, publicKey, expires, approvedBy, manager, operator, blocked, \
-             services, keyBox IS NOT NULL AS sidebar \
+             services, keyBox IS NOT NULL AS sidebar, sessionLastUsed \
              FROM devices WHERE account = ?1 AND (expires IS NULL OR expires > ?2) ORDER BY rowid",
         )?;
         let rows = stmt.query_map(params![account, now_ms], |row| {
@@ -558,6 +590,7 @@ impl Store {
                 blocked: row.get(6)?,
                 services: row.get(7)?,
                 sidebar: row.get(8)?,
+                session_last_used: row.get(9)?,
             })
         })?;
         let mut out = Vec::new();
@@ -574,10 +607,14 @@ impl Store {
     fn device_at(&self, auth: &str, now_ms: i64) -> Result<Value> {
         let mut stmt = self.db.prepare_cached(&format!(
             "SELECT {DEVICE_COLUMNS} FROM devices WHERE auth = ?1 AND blocked=0 \
-             AND (temporaryUntil IS NULL OR temporaryUntil>?2)"
+             AND (temporaryUntil IS NULL OR temporaryUntil>?2)
+             AND (sessionLastUsed IS NULL OR sessionLastUsed>?3)"
         ))?;
         let row = stmt
-            .query_row(params![auth, now_ms], DeviceRow::from_row)
+            .query_row(
+                params![auth, now_ms, session_cutoff(now_ms)],
+                DeviceRow::from_row,
+            )
             .optional()?
             .ok_or(Error(401))?;
         ensure(row.expires.is_none_or(|e| e > now_ms), 401)?;
@@ -597,7 +634,8 @@ impl Store {
         ensure(
             !opt_bool(obj, "web", false)?
                 && !obj.contains_key("webOrigin")
-                && !obj.contains_key("temporary"),
+                && !obj.contains_key("temporary")
+                && !obj.contains_key("session"),
             400,
         )?;
         let offered: Vec<&str> = match obj.get("services") {
@@ -714,12 +752,23 @@ impl Store {
         Ok(json!({"devices": devices}))
     }
 
-    pub fn expire_temporary(&self, time: i64) -> Result<HashSet<String>> {
-        let mut stmt = self
-            .db
-            .prepare_cached("DELETE FROM devices WHERE temporaryUntil<=? RETURNING account")?;
+    // A request queued after the cutoff cannot revive a session between sweeps.
+    pub fn record_use(&self, device: &str) -> Result<()> {
+        let time = now();
+        self.db
+            .prepare_cached(
+                "UPDATE devices SET sessionLastUsed=? WHERE id=? AND sessionLastUsed>?",
+            )?
+            .execute(params![time, device, session_cutoff(time)])?;
+        Ok(())
+    }
+
+    pub fn expire_access(&self, time: i64) -> Result<HashSet<String>> {
+        let mut stmt = self.db.prepare_cached(
+            "DELETE FROM devices WHERE temporaryUntil<=? OR sessionLastUsed<=? RETURNING account",
+        )?;
         let mut accounts: HashSet<String> = stmt
-            .query_map([time], |row| row.get(0))?
+            .query_map(params![time, session_cutoff(time)], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         // A tab's editing key is ephemeral, even on a remembered browser.
         let mut edits = self.db.prepare_cached(
@@ -816,6 +865,7 @@ impl Store {
                 return Ok(None);
             }
         }
+        let time = now();
         let row: Option<(Option<String>, Option<String>)> = self
             .db
             .prepare_cached(
@@ -823,11 +873,13 @@ impl Store {
                  JOIN devices d ON d.id=r.device \
                  WHERE r.id=?1 AND r.pending=0 AND (?2 IS NULL OR h.account=?2) \
                  AND (d.temporaryUntil IS NULL OR d.temporaryUntil>?3) \
+                 AND (d.sessionLastUsed IS NULL OR d.sessionLastUsed>?4) \
                  AND (r.temporaryUntil IS NULL OR r.temporaryUntil>?3)",
             )?
-            .query_row(params![id, self.allowed.as_deref(), now()], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+            .query_row(
+                params![id, self.allowed.as_deref(), time, session_cutoff(time)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .optional()?;
         let Some((host_auth, device_auth)) = row else {
             return Ok(None);
@@ -1132,7 +1184,7 @@ impl Store {
                 continue;
             }
             let services: Value = serde_json::from_str(&row.services)?;
-            devices.push(json!({
+            let mut device = json!({
                 "id": row.id,
                 "publicKey": row.public_key,
                 "name": row.id.get(..12).ok_or(Error(500))?,
@@ -1143,7 +1195,12 @@ impl Store {
                 "approvedBy": row.approved_by,
                 "blocked": row.blocked,
                 "services": services,
-            }));
+            });
+            if let Some(last_used) = row.session_last_used {
+                device["session"] = json!(true);
+                device["lastUsed"] = json!(last_used);
+            }
+            devices.push(device);
         }
 
         let mut map = Map::new();
@@ -1154,7 +1211,10 @@ impl Store {
         if ctx.manager || ctx.operator {
             map.insert("people".into(), self.people(ctx, account)?);
         }
-        if sync_available && !ctx.operator && ctx.key_box.is_none() && self.find(ctx.id)?.is_some()
+        if sync_available
+            && !ctx.operator
+            && ctx.key_box.is_none()
+            && self.find(ctx.id)?.is_some_and(|d| !d.session)
         {
             map.insert("syncAvailable".into(), json!(true));
         }
@@ -1339,6 +1399,7 @@ impl Store {
         )?;
         if guidance {
             ensure(!ro.contains_key("guidance"), 400)?;
+            ensure(!client.session || ro.contains_key("tetRouteId"), 403)?;
             let count: i64 = self.db.query_row(
                 "SELECT COUNT(*) FROM routes r JOIN devices h ON h.id=r.host
                  WHERE h.account=? AND r.service='guidance'",
@@ -1357,6 +1418,7 @@ impl Store {
         } else if manage {
             ensure(
                 client.operator == 0
+                    && !client.session
                     && (client.id == ctx.id
                         || client.manager != 0
                         || client.approved_by.as_deref() == Some(ctx.id)),
@@ -1432,6 +1494,7 @@ impl Store {
         let has_key = obj.contains_key("key");
         let manager = opt_bool(obj, "manager", false)?;
         let temporary = opt_bool(obj, "temporary", false)?;
+        let session = opt_bool(obj, "session", false)?;
         let routes: &[Value] = match obj.get("routes") {
             None => &[],
             Some(Value::Array(items)) => {
@@ -1444,12 +1507,12 @@ impl Store {
             Some(_) => return Err(Error(400)),
         };
 
-        if temporary {
+        if temporary || session {
             ensure(
                 !manager
                     && !trust_operator
                     && !has_key
-                    && !routes.is_empty()
+                    && (!temporary || (!session && !routes.is_empty()))
                     && routes
                         .iter()
                         .all(|r| matches!(r["service"].as_str(), Some("tet" | "host" | "storage"))),
@@ -1459,7 +1522,7 @@ impl Store {
         ensure(
             valid_id(id)
                 && id != ctx.id
-                && (has_key || trust_operator || manager || !routes.is_empty())
+                && (has_key || trust_operator || manager || session || !routes.is_empty())
                 && routes.iter().all(|r| r["host"] == id || r["device"] == id),
             400,
         )?;
@@ -1476,6 +1539,7 @@ impl Store {
             if other.expires.is_none() {
                 ensure(
                     has_key
+                        && !other.session
                         && other.key_box.is_none()
                         && other.approved_by.as_deref() == Some(ctx.id)
                         && other.operator == 0
@@ -1510,9 +1574,9 @@ impl Store {
             if other.expires.is_some() {
                 this.db
                     .prepare_cached(
-                        "UPDATE devices SET expires=NULL, approvedBy=?1, manager=?2 WHERE id=?3",
+                        "UPDATE devices SET expires=NULL, approvedBy=?1, manager=?2, sessionLastUsed=?3 WHERE id=?4",
                     )?
-                    .execute(params![ctx.id, i64::from(manager), id])?;
+                    .execute(params![ctx.id, i64::from(manager), session.then_some(now_ms), id])?;
             }
             for route in routes {
                 this.add_route_inner(ctx, account, route, tier.guidance_routes)?;
