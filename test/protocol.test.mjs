@@ -493,13 +493,50 @@ test("update slots compare holder and build and isolate operator status", async 
   assert.equal((await update(peer, "release", 42, peer.id)).status, 409);
   assert.deepEqual((await status(peer)).json.updates, { busy: true, failedBuilds: [42] });
   const expected = {
-    busy: true, failedBuilds: [42], holder: { id: peer.id, build: 43 },
+    busy: true, failedBuilds: [42], failures: [{ build: 42, device: peer.id }],
+    holder: { id: peer.id, build: 43, online: false },
     builds: { [home.id]: 41, [peer.id]: 40 },
   };
   assert.deepEqual((await status(owner)).json.updates, expected);
   const directory = (await status(home)).json;
   assert.deepEqual(directory.updates, expected);
   assert.ok(!directory.devices.some(d => d.id === peer.id));
+});
+
+// A Tet operator with no route to the holder must still see live holder presence and the failure reporter, while peers stay isolated.
+test("update status reports live holder presence and failure reporters without exposing peers", { timeout: 10000 }, async t => {
+  const srv = await start(t);
+  const { owner, operator: home } = await enrolled(srv);
+  const peer = await linkDevice(srv, srv.token(), { operator: true, services: ["storage"] });
+  assert.equal((await post(srv, "approve", owner.token, { id: peer.id, trustOperator: true })).status, 204);
+  assert.equal((await post(srv, "updates", peer.token, { op: "take", build: 42 })).status, 204);
+
+  const initial = (await post(srv, "status", home.token)).json;
+  assert.deepEqual(initial.updates.holder, { id: peer.id, build: 42, online: false });
+  assert.deepEqual(initial.updates.failures, []);
+  assert.ok(!initial.routes.some(r => r.host === peer.id));
+
+  const waitOnline = post(srv, "status", home.token, { wait: true, version: initial.version });
+  await delay(50);
+  const socket = await control(t, srv, peer, ["storage"]);
+  const online = (await waitOnline).json;
+  assert.deepEqual(online.updates.holder, { id: peer.id, build: 42, online: true });
+  assert.deepEqual((await post(srv, "status", owner.token)).json.updates.holder, { id: peer.id, build: 42, online: true });
+
+  const waitOffline = post(srv, "status", home.token, { wait: true, version: online.version });
+  await delay(50);
+  socket.ws.close();
+  const offline = (await waitOffline).json;
+  assert.deepEqual(offline.updates.holder, { id: peer.id, build: 42, online: false });
+
+  assert.equal((await post(srv, "updates", peer.token, { op: "fail", build: 42, holder: peer.id })).status, 204);
+  for (const viewer of [home, owner]) {
+    const after = (await post(srv, "status", viewer.token)).json.updates;
+    assert.equal(after.holder, null);
+    assert.deepEqual(after.failedBuilds, [42]);
+    assert.deepEqual(after.failures, [{ build: 42, device: peer.id }]);
+  }
+  assert.deepEqual((await post(srv, "status", peer.token)).json.updates, { busy: false, failedBuilds: [42] });
 });
 
 // Blocking or removing a holder must wake waiting operators and leave the slot available.
@@ -1301,7 +1338,7 @@ test("isolated recovery keeps only currently authorized access and matching live
   }
   assert.ok((await post(after, "fleet", other)).json.devices.some(d => d.id === blocked.id && d.blocked));
   const status = (await post(after, "status", operator.token)).json;
-  assert.deepEqual(status.updates.holder, { id: operator.id, build: 42 });
+  assert.deepEqual(status.updates.holder, { id: operator.id, build: 42, online: false });
   assert.equal(status.updates.builds[operator.id], 41);
   for (const route of [retiring, tet, restricted, temporary]) {
     assert.ok(status.routes.some(r => r.id === route.id && r.pending && !r.box));
