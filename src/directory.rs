@@ -102,6 +102,21 @@ impl Directory {
         recv.await.map_err(|_| Error(503))?
     }
 
+    // Background work waits for room in the queue instead of failing under load.
+    pub async fn wait_call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut State) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (send, recv) = oneshot::channel();
+        self.jobs
+            .send(Box::new(move |d| {
+                let _ = send.send(f(d));
+            }))
+            .await
+            .map_err(|_| Error(503))?;
+        recv.await.map_err(|_| Error(503))?
+    }
+
     pub async fn request(&self, req: Arc<Request>, wait: bool) -> Result<Reply> {
         let access = matches!(
             req.action.as_str(),
@@ -433,6 +448,11 @@ impl State {
                 .store
                 .db
                 .execute("DELETE FROM egress WHERE day<?", [time / 86_400_000 - 1]);
+            for room in self.rooms.values_mut() {
+                // A bucket idle for a full refill is full again, so forgetting it changes nothing.
+                room.notices
+                    .retain(|_, rate| rate.idle() < crate::push::REFILL_SECS);
+            }
             self.rooms.retain(|_, r| {
                 !r.idle()
                     || Arc::strong_count(&r.budget) != 1

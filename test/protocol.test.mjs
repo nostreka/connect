@@ -1530,20 +1530,20 @@ test("manage service opens over host/tet control sockets, revokes independently,
   assert.deepEqual((await tetEp.event("lease")).channels, [manageTetCh]);
 });
 
-// A local HTTP/2 stand-in for one APNs environment.
+// A local HTTP/2 stand-in for one APNs environment. `reply` may hold a response with a promise.
 async function fakeApns(t, reply = () => [200, ""]) {
   const requests = [], waiters = [];
   const server = createServer();
   server.on("stream", (stream, headers) => {
     const chunks = [];
     stream.on("data", chunk => chunks.push(chunk));
-    stream.on("end", () => {
+    stream.on("end", async () => {
       const request = { headers, body: Buffer.concat(chunks).toString() };
-      const [status, body] = reply(request);
-      stream.respond({ ":status": status, "content-type": "application/json" });
-      stream.end(body);
       if (waiters.length) waiters.shift()(request);
       else requests.push(request);
+      const [status, body] = await reply(request);
+      stream.respond({ ":status": status, "content-type": "application/json" });
+      stream.end(body);
     });
   });
   server.listen(0, "127.0.0.1");
@@ -1640,4 +1640,77 @@ test("notify relays sealed boxes to APNs over live routes and forgets gone token
     recipients: [{ device: other.owner.id, box }] });
   unconfigured.send({ type: "lease", channels: [], challenge: "still-open" });
   assert.equal((await unconfigured.event("lease")).challenge, "still-open");
+});
+
+// Catches a queued delivery sent after its route was revoked or its token
+// registration replaced, an APNs error that is retried or deletes the token,
+// and a provider token APNs refused being reused or re-signed on every error.
+test("queued deliveries recheck access and APNs errors are never retried", { timeout: 20000 }, async t => {
+  const script = [];
+  const apns = await fakeApns(t, () => script.shift() ?? [200, ""]);
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const dir = mkdtempSync(join(tmpdir(), "connect-apns-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const keyFile = join(dir, "AuthKey.p8");
+  writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }));
+  const srv = await start(t, { limits: {
+    CONNECT_APNS_KEY_FILE: keyFile, CONNECT_APNS_KEY_ID: "KEY1234567", CONNECT_APNS_TEAM_ID: "2EWK24Z876",
+    CONNECT_TEST_APNS_PRODUCTION: apns.origin, CONNECT_TEST_APNS_SLOTS: "1",
+  } });
+  const { owner, operator } = await enrolled(srv);
+  const phone = await linkDevice(srv, srv.token()), tablet = await linkDevice(srv, srv.token());
+  const phoneRoute = makeGrant(operator.id, phone.id, "host");
+  assert.equal((await post(srv, "approve", owner.token, { id: phone.id, routes: [phoneRoute.grant] })).status, 204);
+  assert.equal((await post(srv, "approve", owner.token, { id: tablet.id,
+    routes: [makeGrant(operator.id, tablet.id, "host").grant] })).status, 204);
+  const register = (device, token) => fetch(srv.origin + "/v1/push", { method: "PUT",
+    headers: { Authorization: `Bearer ${device.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ token, environment: "production", bundleId: "com.nostreka.ai" }) });
+  for (const [device, token] of [[owner, "a1"], [phone, "b2"], [tablet, "c3"]]) {
+    assert.equal((await register(device, token.repeat(32))).status, 204);
+  }
+  const op = await control(t, srv, operator, ["host", "tet"]);
+  const notify = (eventId, devices) => op.send({ type: "notify", eventId, kind: "question", conversation: "c",
+    recipients: devices.map(({ id }) => ({ device: id, box: opaque(64) })) });
+  const next = async () => {
+    const { headers, body } = await apns.next();
+    return { path: headers[":path"], bearer: headers.authorization, eventId: JSON.parse(body).eventId };
+  };
+
+  // Hold the only slot, queue deliveries, then end their access before the slot frees.
+  let release;
+  script.push(new Promise(resolve => { release = () => resolve([200, ""]); }));
+  notify("held", [owner]);
+  assert.equal((await next()).eventId, "held");
+  notify("stale", [phone, tablet]);
+  op.send({ type: "lease", channels: [], challenge: "queued" });
+  assert.equal((await op.event("lease")).challenge, "queued");
+  assert.equal((await post(srv, "revoke", owner.token, { id: phoneRoute.id })).status, 204);
+  assert.equal((await register(tablet, "d4".repeat(32))).status, 204);
+  release();
+  notify("after", [owner]);
+  const after = await next();
+  assert.equal(after.eventId, "after");
+  assert.equal(after.path, "/3/device/" + "a1".repeat(32));
+
+  // Each error is attempted once and keeps the token. Only a 403 replaces the provider token.
+  const seen = {};
+  for (const [status, reason] of [[400, "BadDeviceToken"], [403, "ExpiredProviderToken"],
+    [429, "TooManyRequests"], [500, "InternalServerError"], [503, "ServiceUnavailable"]]) {
+    script.push([status, JSON.stringify({ reason })]);
+    notify(`error-${status}`, [owner]);
+    const request = await next();
+    assert.equal(request.eventId, `error-${status}`);
+    seen[status] = request.bearer;
+    if (status === 403) await delay(1100); // A new provider token needs a new iat second.
+  }
+  notify("final", [owner]);
+  const last = await next();
+  assert.equal(last.eventId, "final");
+  assert.equal(last.path, "/3/device/" + "a1".repeat(32));
+  assert.equal(seen[400], after.bearer);
+  assert.equal(seen[403], after.bearer);
+  assert.notEqual(seen[429], seen[403]);
+  for (const bearer of [seen[500], seen[503], last.bearer]) assert.equal(bearer, seen[429]);
+  assert.equal(apns.requests.length, 0);
 });

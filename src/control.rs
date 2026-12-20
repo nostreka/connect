@@ -357,6 +357,27 @@ impl State {
         })
     }
 
+    // A queued delivery goes out only while its operator is connected and its
+    // route and exact token registration are still live.
+    pub fn deliverable(
+        &self,
+        account: &str,
+        host: &str,
+        device: &str,
+        registration: i64,
+    ) -> Result<bool> {
+        let connected = self.rooms.get(account).is_some_and(|room| {
+            room.clients
+                .values()
+                .any(|ep| ep.device == host && ep.out.open() && !ep.services.is_empty())
+        });
+        Ok(connected
+            && self
+                .store
+                .push_target(host, device)?
+                .is_some_and(|target| target.id == registration))
+    }
+
     pub fn control(&mut self, account: &str, id: u64, v: &Value) -> Result<()> {
         let kind = string(v, "type")?;
         if kind == "signal" {
@@ -515,7 +536,7 @@ impl State {
                 for (device, sealed) in &notice.recipients {
                     if let Some(target) = self.store.push_target(&host, device)?
                         && queue
-                            .try_send(notice.delivery(device, target, sealed))
+                            .try_send(notice.delivery(account, &host, device, target, sealed))
                             .is_err()
                     {
                         eprintln!("Dropped a notification because the APNs queue is full");

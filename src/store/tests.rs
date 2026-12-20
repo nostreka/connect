@@ -1407,9 +1407,10 @@ fn manage_service_grants_and_boundaries() -> Result<()> {
     Ok(())
 }
 
-// Catches a push token that outlives its device, block or session, a second
-// device keeping a taken-over token, or a recipient reached without a live
-// host or Tet route from the sending operator.
+// Catches a push token that outlives its device, block or session, a token
+// taken over from another account or kept by the older device of the same
+// account, a late APNs 410 ending a newer registration, or a recipient reached
+// without a live host or Tet route from an unblocked sending operator.
 #[test]
 fn push_tokens_follow_devices_and_live_routes() -> Result<()> {
     let mut store = Store::open(Path::new(":memory:"), None)?;
@@ -1444,8 +1445,9 @@ fn push_tokens_follow_devices_and_live_routes() -> Result<()> {
         "grant",
         make_route(&other.id, &owner.id, "storage"),
     )?;
-    let register = |store: &Store, dev: &Dev, body: Value| {
-        store.register_push(&store.device(&dev.auth)?, &body)
+    let register = |store: &mut Store, dev: &Dev, body: Value| {
+        let d = store.device(&dev.auth)?;
+        store.register_push(&d, &body)
     };
     let held = |store: &Store, dev: &Dev| -> Result<i64> {
         Ok(store.db.query_row(
@@ -1466,9 +1468,9 @@ fn push_tokens_follow_devices_and_live_routes() -> Result<()> {
     ] {
         let mut bad = body.clone();
         bad[key] = value;
-        assert_eq!(register(&store, &owner, bad).unwrap_err().0, 400);
+        assert_eq!(register(&mut store, &owner, bad).unwrap_err().0, 400);
     }
-    register(&store, &owner, body.clone())?;
+    register(&mut store, &owner, body.clone())?;
     let target = store.push_target(&host.id, &owner.id)?.unwrap();
     assert_eq!(target.token, first.to_ascii_lowercase());
     assert!(target.production);
@@ -1477,7 +1479,7 @@ fn push_tokens_follow_devices_and_live_routes() -> Result<()> {
     // A replacement keeps one row per device. A device taking over a token removes the older holder.
     let second = "cd".repeat(32);
     register(
-        &store,
+        &mut store,
         &owner,
         json!({ "token": second, "environment": "development", "bundleId": "com.nostreka.dev" }),
     )?;
@@ -1495,23 +1497,42 @@ fn push_tokens_follow_devices_and_live_routes() -> Result<()> {
         json!({ "id": phone.id, "session": true, "routes": [make_route(&host.id, &phone.id, "tet")] }),
     )?;
     register(
-        &store,
+        &mut store,
         &phone,
         json!({ "token": second, "environment": "development", "bundleId": "com.nostreka.ai" }),
     )?;
     assert_eq!(held(&store, &owner)?, 0);
-    register(&store, &owner, body.clone())?;
+    register(&mut store, &owner, body.clone())?;
 
     // Only the route host may notify, and only over a host or Tet route, not storage.
     assert!(store.push_target(&other.id, &owner.id)?.is_none());
     assert!(store.push_target(&host.id, &phone.id)?.is_some());
 
-    // APNs expiry leaves a newer registration alone.
-    store.expire_push(&owner.id, &second)?;
-    assert_eq!(held(&store, &owner)?, 1);
-    store.expire_push(&owner.id, &first.to_ascii_lowercase())?;
+    // Another account cannot take the token over, and the holder keeps it.
+    let stranger = link_identified(&mut store, "two", json!({}), t);
+    call(&mut store, &stranger, "start", json!({}))?;
+    assert_eq!(
+        register(&mut store, &stranger, body.clone()).unwrap_err().0,
+        409
+    );
+    assert_eq!(
+        store.push_target(&host.id, &owner.id)?.unwrap().token,
+        first.to_ascii_lowercase()
+    );
+
+    // A late 410 ends only the registration it answered, not a newer one of the same token.
+    let stale = store.push_target(&host.id, &owner.id)?.unwrap().id;
+    register(
+        &mut store,
+        &owner,
+        json!({ "token": first, "environment": "development", "bundleId": "com.nostreka.ai" }),
+    )?;
+    store.expire_push(stale)?;
+    let fresh = store.push_target(&host.id, &owner.id)?.unwrap();
+    assert!(fresh.id != stale && !fresh.production);
+    store.expire_push(fresh.id)?;
     assert_eq!(held(&store, &owner)?, 0);
-    register(&store, &owner, body.clone())?;
+    register(&mut store, &owner, body.clone())?;
 
     // A pending route stops delivery and a block drops the token.
     call(&mut store, &owner, "revoke", json!({ "id": route["id"] }))?;
@@ -1524,7 +1545,7 @@ fn push_tokens_follow_devices_and_live_routes() -> Result<()> {
         json!({ "id": tablet.id, "routes": [make_route(&host.id, &tablet.id, "host")] }),
     )?;
     register(
-        &store,
+        &mut store,
         &tablet,
         json!({ "token": "ef".repeat(32), "environment": "production", "bundleId": "com.nostreka.ai" }),
     )?;
@@ -1541,7 +1562,7 @@ fn push_tokens_follow_devices_and_live_routes() -> Result<()> {
         json!({ "id": laptop.id, "routes": [make_route(&host.id, &laptop.id, "host")] }),
     )?;
     register(
-        &store,
+        &mut store,
         &laptop,
         json!({ "token": "01".repeat(32), "environment": "production", "bundleId": "com.nostreka.ai" }),
     )?;
@@ -1552,5 +1573,6 @@ fn push_tokens_follow_devices_and_live_routes() -> Result<()> {
     assert_eq!(held(&store, &owner)?, 1);
     store.unregister_push(&store.device(&owner.auth)?)?;
     assert_eq!(held(&store, &owner)?, 0);
+    register(&mut store, &stranger, body)?;
     Ok(())
 }

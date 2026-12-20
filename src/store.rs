@@ -96,7 +96,8 @@ CREATE TRIGGER IF NOT EXISTS free_update_slot AFTER DELETE ON devices BEGIN
   UPDATE account_updates SET holder=NULL, build=NULL WHERE account=OLD.account AND holder=OLD.id;
 END;
 CREATE TABLE IF NOT EXISTS push_tokens (
-  device TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  device TEXT UNIQUE NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
   token TEXT UNIQUE NOT NULL, production INTEGER NOT NULL, bundle TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS routes_device ON routes(device);

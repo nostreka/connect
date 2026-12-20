@@ -15,7 +15,7 @@ use std::{
     fs,
     io::{self, Read},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::{Semaphore, mpsc};
 
@@ -34,7 +34,9 @@ const MAX_CONVERSATION: usize = 128;
 // APNs rejects an apns-collapse-id longer than 64 bytes.
 const MAX_EVENT: usize = 64;
 // APNs rejects provider tokens older than an hour and refreshes more often than every 20 minutes.
-const BEARER_TTL: Duration = Duration::from_secs(45 * 60);
+const BEARER_TTL_SECS: i64 = 45 * 60;
+// An operator's notification bucket (60 units, one per second) refills within this time.
+pub const REFILL_SECS: u64 = 60;
 const APPLE: [&str; 2] = [
     "https://api.sandbox.push.apple.com",
     "https://api.push.apple.com",
@@ -48,7 +50,10 @@ pub struct Notice {
 }
 
 pub struct Delivery {
+    account: String,
+    host: String,
     device: String,
+    registration: i64,
     token: String,
     production: bool,
     topic: String,
@@ -110,9 +115,19 @@ impl Notice {
         })
     }
 
-    pub fn delivery(&self, device: &str, target: PushToken, sealed: &str) -> Delivery {
+    pub fn delivery(
+        &self,
+        account: &str,
+        host: &str,
+        device: &str,
+        target: PushToken,
+        sealed: &str,
+    ) -> Delivery {
         Delivery {
+            account: account.to_owned(),
+            host: host.to_owned(),
             device: device.to_owned(),
+            registration: target.id,
             token: target.token,
             production: target.production,
             topic: target.topic,
@@ -175,7 +190,8 @@ pub struct Apns {
     key: EncodingKey,
     header: Header,
     team: String,
-    bearer: Mutex<Option<(Instant, String)>>,
+    // Issued at, in Unix seconds, and the signed token.
+    bearer: Mutex<Option<(i64, String)>>,
 }
 
 impl Apns {
@@ -227,21 +243,41 @@ impl Apns {
         Ok(Some(apns))
     }
 
+    // APNs compares iat with its own clock, so the age is wall-clock time, also across a suspend.
     fn bearer(&self) -> Result<String> {
         let mut cached = self.bearer.lock().unwrap();
-        if let Some((at, token)) = cached.as_ref()
-            && at.elapsed() < BEARER_TTL
+        let time = now() / 1000;
+        if let Some((issued, token)) = cached.as_ref()
+            && time - issued < BEARER_TTL_SECS
         {
             return Ok(token.clone());
         }
-        let claims = json!({"iss": self.team, "iat": now() / 1000});
+        let claims = json!({"iss": self.team, "iat": time});
         let token =
             jsonwebtoken::encode(&self.header, &claims, &self.key).map_err(|_| Error(500))?;
-        *cached = Some((Instant::now(), token.clone()));
+        *cached = Some((time, token.clone()));
         Ok(token)
     }
 
+    // APNs refused this provider token. Concurrent refusals of it sign one replacement.
+    fn forget(&self, used: &str) {
+        let mut cached = self.bearer.lock().unwrap();
+        if cached.as_ref().is_some_and(|(_, token)| token == used) {
+            *cached = None;
+        }
+    }
+
+    // Each delivery is attempted once. A failure is logged without the token or box.
     async fn send(&self, d: Delivery, dir: &Directory) {
+        // Access can end while a delivery waits for a slot. Check it right before sending.
+        let registration = d.registration;
+        let (account, host, device) = (d.account, d.host, d.device);
+        let current = dir
+            .wait_call(move |s| s.deliverable(&account, &host, &device, registration))
+            .await;
+        if !matches!(current, Ok(true)) {
+            return;
+        }
         let Ok(bearer) = self.bearer() else {
             eprintln!("Cannot sign the APNs provider token");
             return;
@@ -261,12 +297,18 @@ impl Apns {
         match response {
             Ok(r) if r.status().is_success() => {}
             Ok(r) if r.status() == reqwest::StatusCode::GONE => {
-                let (device, token) = (d.device, d.token);
-                let _ = dir
-                    .call(move |s| s.store.expire_push(&device, &token))
-                    .await;
+                if dir
+                    .wait_call(move |s| s.store.expire_push(registration))
+                    .await
+                    .is_err()
+                {
+                    eprintln!("Cannot forget an APNs token that is no longer valid");
+                }
             }
             Ok(r) => {
+                if r.status() == reqwest::StatusCode::FORBIDDEN {
+                    self.forget(&bearer);
+                }
                 let status = r.status().as_u16();
                 let body = r.bytes().await.unwrap_or_default();
                 let reason = serde_json::from_slice::<Value>(&body).unwrap_or_default()["reason"]
@@ -283,7 +325,11 @@ impl Apns {
 
 pub async fn run(apns: Apns, mut queue: mpsc::Receiver<Delivery>, dir: Directory) {
     let apns = Arc::new(apns);
-    let slots = Arc::new(Semaphore::new(64));
+    let slots = 64;
+    // Tests hold deliveries in line behind a single slot.
+    #[cfg(test)]
+    let slots = option("CONNECT_TEST_APNS_SLOTS").map_or(slots, |n| n.parse().unwrap());
+    let slots = Arc::new(Semaphore::new(slots));
     while let Some(delivery) = queue.recv().await {
         let Ok(slot) = slots.clone().acquire_owned().await else {
             break;
