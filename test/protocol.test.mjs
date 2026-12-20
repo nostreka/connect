@@ -653,6 +653,16 @@ async function relay(t, srv, endpoint) {
   return data;
 }
 
+// A server restart must reach both sockets before exit, even when control cleanup closes its relay.
+test("shutdown announces service restart on control and relay", { timeout: 10000 }, async t => {
+  const srv = await start(t);
+  const { owner } = await enrolled(srv);
+  const device = await control(t, srv, owner);
+  const data = await relay(t, srv, device);
+  await srv.stop();
+  assert.deepEqual(await Promise.all([device.closed(), data.closed()]), [1012, 1012]);
+});
+
 // Revoking one guidance scope must leave the contact and other Spaces on that home usable.
 test("guidance has independent encrypted grants on the Tet endpoint", async t => {
   const srv = await start(t);
