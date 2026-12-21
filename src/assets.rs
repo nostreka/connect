@@ -209,6 +209,7 @@ impl Assets {
             for file in [
                 "app.js",
                 "ui.js",
+                "integration.js",
                 "view.css",
                 "preview.html",
                 "tet-small.svg",
