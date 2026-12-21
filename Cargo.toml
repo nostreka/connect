@@ -1,6 +1,6 @@
 [package]
 name = "nostreka-connect"
-version = "0.2.10"
+version = "0.2.11"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
