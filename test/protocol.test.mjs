@@ -67,6 +67,7 @@ function makeAiDir(t) {
     ["client/NOTICES", "Client notices and corresponding source"],
     ["client/view/app.js", "console.log('nostreka');\n".repeat(40)],
     ["client/view/ui.js", "export {};"],
+    ["client/view/integration.js", "export {};"],
     ["client/view/view.css", "body{color:inherit}"],
     ["client/view/preview.html", "<!doctype html><p>preview</p>"],
     ["client/view/tet-small.svg", "<svg/>"],
@@ -242,8 +243,8 @@ test("management and the static API 5 client cannot resume old Web sessions", as
   assert.ok(csp.includes("script-src " + srv.origin + "/app/"));
   assert.match(csp, /worker-src 'none'/);
   assert.doesNotMatch(csp, /unsafe|clerk|issuer|v1\/relay/i);
-  for (const file of ["app.js", "ui.js", "view.css", "web.js", "web.css", "exchange.js", "bridge.js", "portal.js",
-    "profile.js", "connect.mjs", "transport.mjs", "channel.mjs", "control.mjs", "tet-small.svg", "nostreka.svg"]) {
+  for (const file of ["app.js", "ui.js", "integration.js", "view.css", "web.js", "web.css", "exchange.js", "bridge.js",
+    "portal.js", "profile.js", "connect.mjs", "transport.mjs", "channel.mjs", "control.mjs", "tet-small.svg", "nostreka.svg"]) {
     assert.equal((await fetch(srv.origin + "/app/" + file)).status, 200);
   }
   assert.equal(await (await fetch(srv.origin + "/app/device.js")).text(), "export const version = 3;");
