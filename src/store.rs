@@ -12,6 +12,7 @@ use crate::error::{Error, Result, ensure};
 use crate::quota::Tier;
 use crate::{digest, now, valid_id};
 
+mod browser;
 mod people;
 mod push;
 mod updates;
@@ -22,7 +23,7 @@ const SNAPSHOT_LIMIT: usize = 16 * 1024 * 1024;
 const RAW_SNAPSHOT_LIMIT: usize = 12 * 1024 * 1024;
 const MIN_RAW_SNAPSHOT: usize = 30;
 const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
-pub(crate) const SERVICES: &[&str] = &["host", "tet", "tools", "storage"];
+pub(crate) const SERVICES: &[&str] = &["host", "tet", "tools", "storage", "browser"];
 const LINK_TTL_MS: i64 = 10 * 60 * 1000;
 const TEMPORARY_TTL_MS: i64 = 30 * 60 * 1000;
 const SESSION_IDLE_HOURS: i64 = 30 * 24;
@@ -65,8 +66,9 @@ CREATE TABLE IF NOT EXISTS routes (
   hostAuth TEXT, deviceAuth TEXT, hostBox TEXT, deviceBox TEXT,
   pending INTEGER NOT NULL DEFAULT 0, temporaryUntil INTEGER
 );
-CREATE UNIQUE INDEX IF NOT EXISTS unique_service ON routes(host,device,service)
-  WHERE service!='guidance';
+DROP INDEX IF EXISTS unique_service;
+CREATE UNIQUE INDEX IF NOT EXISTS unique_service_route ON routes(host,device,service)
+  WHERE service!='guidance' AND (service!='browser' OR pending=0);
 CREATE TRIGGER IF NOT EXISTS retire_routes AFTER DELETE ON devices BEGIN
   UPDATE routes SET pending=1, hostAuth=NULL, deviceAuth=NULL, hostBox=NULL, deviceBox=NULL
     WHERE device=OLD.id OR issuer=OLD.id;
@@ -215,6 +217,7 @@ struct RouteRef {
     host: String,
     device: String,
     pending: i64,
+    service: String,
 }
 
 pub struct Store {
@@ -471,6 +474,13 @@ impl Store {
         )? {
             db.execute_batch("ALTER TABLE routes ADD COLUMN temporaryUntil INTEGER")?;
         }
+        for table in ["vaults", "routes"] {
+            if !db.column_exists(None, table, "browserGeneration")? {
+                db.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN browserGeneration INTEGER NOT NULL DEFAULT 0"
+                ))?;
+            }
+        }
         db.execute_batch(
             "CREATE INDEX IF NOT EXISTS temporary ON devices(temporaryUntil)
             WHERE temporaryUntil IS NOT NULL;
@@ -675,6 +685,7 @@ impl Store {
                     ensure(SERVICES.contains(&s) && seen.insert(s), 400)?;
                     list.push(s);
                 }
+                ensure(!seen.contains("browser") || list.len() == 1, 400)?;
                 list
             }
             Some(_) => return Err(Error(400)),
@@ -817,6 +828,7 @@ impl Store {
             params![account, id, now()],
         )?;
         ensure(count == 1, 404)?;
+        self.fence_browser_removal(account, id)?;
         self.db.execute(
             "UPDATE account_updates SET holder=NULL, build=NULL WHERE account=? AND holder=?",
             [account, id],
@@ -850,26 +862,22 @@ impl Store {
         ensure(d["expires"].is_null() && d["manager"] == 1, 403)?;
         let sealed = body["box"].as_str().ok_or(Error(400))?;
         ensure(encoded(sealed, 40, 64 * 1024), 400)?;
+        // Legacy writers can only update vaults that have never enabled Browser.
+        let generation = match fields.get("generation") {
+            None => 0,
+            Some(n) => n
+                .as_i64()
+                .filter(|n| (0..=MAX_SAFE_INTEGER).contains(n))
+                .ok_or(Error(400))?,
+        };
+        let count = fields.len() - usize::from(fields.contains_key("generation"));
         if let Some(previous) = fields.get("previous") {
             let hash = previous.as_str().ok_or(Error(400))?;
-            ensure(fields.len() == 2 && valid_id(hash), 400)?;
-            // Compare the exact ciphertext read by the unlocking client.
-            // No host identity, passphrase or cleartext revision is needed.
-            let old: String = self
-                .db
-                .query_row("SELECT box FROM vaults WHERE account=?", [account], |r| {
-                    r.get(0)
-                })
-                .optional()?
-                .ok_or(Error(409))?;
-            ensure(digest(&old) == hash, 409)?;
-            let changed = self.db.execute(
-                "UPDATE vaults SET box=? WHERE account=? AND box=?",
-                params![sealed, account, old],
-            )?;
-            ensure(changed == 1, 409)?;
+            ensure(count == 2, 400)?;
+            self.replace_vault(account, hash, Some(sealed), generation, generation)?;
         } else {
-            ensure(fields.len() == 1, 400)?;
+            ensure(count == 1, 400)?;
+            ensure(generation == 0, 409)?;
             self.db.execute(
                 "INSERT INTO vaults(account,box) VALUES(?,?)",
                 [account, sealed],
@@ -1057,9 +1065,10 @@ impl Store {
                 Ok(Value::Null)
             }
             "person" => self.consent(&ctx, account, body, tier.devices),
+            "browser" => self.run_tx(in_tx, |this| this.browser(&ctx, account, body, tier)),
             "grant" => {
                 self.run_tx(in_tx, |this| {
-                    this.add_route_inner(&ctx, account, body, tier.guidance_routes)
+                    this.add_route_inner(&ctx, account, body, tier.guidance_routes, None)
                 })?;
                 Ok(Value::Null)
             }
@@ -1074,7 +1083,7 @@ impl Store {
                     let route = this
                         .db
                         .prepare_cached(
-                            "SELECT r.id, r.host, r.device, r.pending FROM routes r \
+                            "SELECT r.id, r.host, r.device, r.pending, r.service FROM routes r \
                              JOIN devices h ON h.id=r.host \
                              WHERE r.id=?1 AND h.account=?2 AND (?3 OR r.host=?4 OR r.device=?4)",
                         )?
@@ -1086,6 +1095,7 @@ impl Store {
                                     host: row.get(1)?,
                                     device: row.get(2)?,
                                     pending: row.get(3)?,
+                                    service: row.get(4)?,
                                 })
                             },
                         )
@@ -1098,7 +1108,8 @@ impl Store {
                             .execute([&route.id])?;
                     } else {
                         ensure(
-                            ctx.manager || route.host == ctx.id || route.device == ctx.id,
+                            route.service != "browser"
+                                && (ctx.manager || route.host == ctx.id || route.device == ctx.id),
                             403,
                         )?;
                         this.db
@@ -1165,12 +1176,13 @@ impl Store {
     fn routes(&self, ctx: &DeviceCtx<'_>, account: &str) -> Result<Vec<Value>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT r.id, r.host, r.device, r.service, r.issuer, r.pending, s.publicKey AS sender, \
-               CASE WHEN r.host=?1 THEN r.hostBox WHEN r.device=?1 THEN r.deviceBox END AS box \
+               CASE WHEN r.host=?1 THEN r.hostBox WHEN r.device=?1 THEN r.deviceBox END AS box, \
+               r.browserGeneration, r.hostBox, r.deviceBox \
              FROM routes r JOIN devices h ON h.id=r.host LEFT JOIN devices s ON r.issuer=s.id \
              WHERE h.account=?2 AND (?3 OR r.host=?1 OR r.device=?1)",
         )?;
         let rows = stmt.query_map(params![ctx.id, account, i64::from(ctx.manager)], |row| {
-            Ok(json!({
+            let mut route = json!({
                 "id": row.get::<_, String>(0)?,
                 "host": row.get::<_, String>(1)?,
                 "device": row.get::<_, String>(2)?,
@@ -1179,7 +1191,16 @@ impl Store {
                 "pending": row.get::<_, i64>(5)? != 0,
                 "sender": row.get::<_, Option<String>>(6)?,
                 "box": row.get::<_, Option<String>>(7)?,
-            }))
+            });
+            if route["service"] == "browser" {
+                route["generation"] = json!(row.get::<_, i64>(8)?);
+                if ctx.manager && route["pending"] == false {
+                    // The manager reseals a changed assignment without rotating the channel keys.
+                    route["hostBox"] = json!(row.get::<_, String>(9)?);
+                    route["deviceBox"] = json!(row.get::<_, String>(10)?);
+                }
+            }
+            Ok(route)
         })?;
         let mut out = Vec::new();
         for row in rows {
@@ -1341,6 +1362,7 @@ impl Store {
         account: &str,
         r: &Value,
         max_guidance_routes: i64,
+        browser_generation: Option<i64>,
     ) -> Result<()> {
         let ro = r.as_object().ok_or(Error(400))?;
         ensure(
@@ -1376,6 +1398,11 @@ impl Store {
             .ok_or(Error(400))?;
         let guidance = service == "guidance";
         let manage = service == "manage";
+        ensure((service == "browser") == browser_generation.is_some(), 403)?;
+        if browser_generation.is_some() {
+            // Only the eight ordinary route fields. Assignments stay sealed.
+            ensure(ro.len() == 8, 400)?;
+        }
         let limit = if guidance { 8192 } else { 2048 };
         ensure(
             valid_id(id)
@@ -1459,6 +1486,21 @@ impl Store {
                         || client.approved_by.as_deref() == Some(ctx.id)),
                 403,
             )?;
+        } else if service == "browser" {
+            ensure(!client.session, 403)?;
+            if client.operator != 0 {
+                let offers: Vec<String> = serde_json::from_str(&client.services)?;
+                ensure(
+                    client.approved_by.as_deref() == Some(ctx.id)
+                        && offers.iter().any(|s| s == "host"),
+                    403,
+                )?;
+            } else {
+                ensure(
+                    client.manager != 0 || client.approved_by.as_deref() == Some(ctx.id),
+                    403,
+                )?;
+            }
         } else if service == "tools" {
             let client_services: Vec<String> = serde_json::from_str(&client.services)?;
             ensure(
@@ -1494,8 +1536,11 @@ impl Store {
         let changes = self
             .db
             .prepare_cached(
-                "INSERT OR IGNORE INTO routes(id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox,temporaryUntil) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT OR IGNORE INTO routes(id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox,temporaryUntil,browserGeneration)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                 ON CONFLICT(id) DO UPDATE SET hostBox=?8, deviceBox=?9, browserGeneration=?11
+                 WHERE service='browser' AND service=?4 AND host=?2 AND device=?3 AND issuer=?5
+                   AND hostAuth=?6 AND deviceAuth=?7 AND pending=0 AND browserGeneration<?11",
             )?
             .execute(params![
                 id,
@@ -1508,6 +1553,7 @@ impl Store {
                 host_box,
                 device_box,
                 ro.contains_key("tetRouteId").then(|| now() + TEMPORARY_TTL_MS),
+                browser_generation.unwrap_or(0),
             ])?;
         ensure(changes > 0, 409)?;
         Ok(())
@@ -1614,7 +1660,7 @@ impl Store {
                     .execute(params![ctx.id, i64::from(manager), session.then_some(now_ms), id])?;
             }
             for route in routes {
-                this.add_route_inner(ctx, account, route, tier.guidance_routes)?;
+                this.add_route_inner(ctx, account, route, tier.guidance_routes, None)?;
             }
             if temporary {
                 this.db.execute(
@@ -1709,6 +1755,7 @@ impl Store {
                     )?
                     .execute(params![box_str, account])?;
             }
+            this.fence_browser_removal(account, id)?;
             this.db
                 .prepare_cached(
                     "DELETE FROM devices WHERE account=?1 AND operator=1 AND approvedBy=?2 AND blocked=0",

@@ -71,7 +71,8 @@ impl State {
         };
         let is_host = grant.side == "host";
         ensure(
-            grant.service != "manage" && (is_host || hello.with_tet.is_none()),
+            !matches!(grant.service.as_str(), "manage" | "browser")
+                && (is_host || hello.with_tet.is_none()),
             403,
         )?;
         let room = self.room(&grant.account)?;

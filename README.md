@@ -198,6 +198,21 @@ Opening a route requires a proof from each side. The endpoints bind both nonces,
 
 A revocation cancels the affected channels. A disconnected operator stops dispatching immediately. During a silent control partition, a 15-second lease limits stale access even when WebRTC still works. Operators request renewals every five seconds only while channels are active. Legacy connections keep their original socket lifetime and heartbeat rules. Direct peers may learn each other's network addresses. Connect sees timing, sizes and the service relationship.
 
+### Browser service
+
+`POST /v1/status` advertises `browser: {version: 1, generation: 0}` before the first Browser transaction. The generation belongs to the account. Pair an operator offering only `["browser"]` with `trustOperator: true`. Browser uses v2 control, subscriptions and channels. Web sockets marked `web: true` and the v1 relay cannot use this service.
+
+The manager that approved the Browser operator can grant access within its account. An executor must be an operator approved by that manager and offering `host`. An owner must be an installed client, either a manager or a permanent non-operator approved by that manager. Sessions and temporary approvals are ineligible. An older web credential can lack a session marker, so the manager must explicitly attest the installed client by full device ID. Both peers must authenticate the route, peer IDs, generation, scope (`owner` or `executor`) and placement (`open` or `existing-only`) in the sealed envelopes. Connect cannot inspect these choices.
+
+Send a manager-authenticated `POST /v1/browser` of up to 2 MiB with these fields.
+
+- `previous` is the same ciphertext digest used by `/v1/vault`. The vault must already exist. Include `box` to replace it, or omit it to reconcile the current choice.
+- `generation` is the value just read from `status.browser`. A stale digest or generation returns `409`. Read both again before retrying.
+- `grants` is an array of routes with exactly `id`, `host`, `device`, `service` set to `browser`, `hostAuth`, `deviceAuth`, `hostBox` and `deviceBox`. Seal each box for the next generation. Each encoded box is 80–2048 bytes. To change placement without closing channels, reseal both boxes and keep the route ID, peers and auth digests. Managers receive both boxes on active Browser rows in status. Each endpoint receives its own `box`. The route's `generation` records its last assignment.
+- `withdraw` is an array of active `{host, device}` pairs. Withdrawal closes channels and clears proofs and boxes. The operator acknowledges each pending ID via `/v1/retire`. A fresh ID and proofs can replace a withdrawn route in the same transaction. The account's device limit squared bounds active and pending Browser routes together.
+
+Send empty arrays for unchanged lists. Success returns `200` with `{generation}` incremented once, even when the ciphertext stays the same. Blocking or removing a device with active Browser access also advances the generation. Generic `approve`, `grant` and `revoke` cannot change Browser routes. After the first transaction, ordinary vault replacements must include the current `generation` alongside `previous` and `box`. These writes preserve the generation. Older clients can still read the vault and use their other services.
+
 ## Web and mobile sessions
 
 For both remembered and tab-only access, the approving manager sends `POST /v1/approve` with `{id, session: true, routes}`. Initial routes may cover `host`, `tet` and `storage`, or be empty. Omit `temporary` and give these grants no fixed deadline. Installed clients and operators omit `session`. A session cannot receive management, operator or sidebar access. Only the approving request sets the marker. In `/v1/status`, session devices have `session: true` and `lastUsed` in Unix milliseconds. The signed-in `/v1/fleet` list stays unchanged.

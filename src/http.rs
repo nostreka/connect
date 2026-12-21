@@ -237,7 +237,7 @@ impl App {
                 })
                 .ok_or(Error(404))?,
         };
-        let access = matches!(action, "revoke" | "remove" | "block" | "logout");
+        let access = matches!(action, "revoke" | "remove" | "block" | "logout" | "browser");
         let request = acquire(if access { &self.access } else { &self.requests })?;
         let (req, mut space) = self.parse(action, &parts.headers, Body::new(body)).await?;
         drop(parts);
@@ -295,15 +295,20 @@ impl App {
             "read" | "status" | "updates" | "fleet" | "block" | "sync/head" | "sync/block"
             | "push" => 1024,
             "write" if raw => 12 * MIB,
+            "browser" => 2 * MIB,
             "start" | "write" | "remove" | "approve" => 16 * MIB + 512 * 1024,
             _ => SMALL,
         };
         if !session && limit > SMALL {
             let hash = auth.clone();
             let reader = action == "write" && raw;
+            let browser = action == "browser";
             self.dir
-                .enqueue(action == "remove", move |state| {
+                .enqueue(action == "remove" || browser, move |state| {
                     let d = state.device(&hash)?;
+                    if browser {
+                        ensure(d["expires"].is_null() && d["manager"] == 1, 403)?;
+                    }
                     if reader {
                         ensure(
                             d["expires"].is_null()

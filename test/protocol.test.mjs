@@ -1455,6 +1455,160 @@ test("account tiers raise relay and device limits per account from config and SQ
   assert.equal((await post(srv, "identify", paidJwt, { id: paidOverflow })).status, 429);
 });
 
+// An old writer, stale manager or ineligible peer must never bypass the Browser policy transaction.
+test("Browser grants and vault writes share a generation and ciphertext precondition", { timeout: 20000 }, async t => {
+  const first = await start(t);
+  const { owner, operator, host } = await enrolled(first);
+  const box = opaque(96);
+  assert.equal((await post(first, "vault", owner.token, { box })).status, 204);
+  await first.stop();
+  // Upgrade a pre-Browser database with existing routes and a manager vault.
+  const db = new DatabaseSync(join(first.data, "connect.sqlite"));
+  db.exec(`ALTER TABLE vaults DROP COLUMN browserGeneration;
+    ALTER TABLE routes DROP COLUMN browserGeneration;
+    DROP INDEX unique_service_route;
+    CREATE UNIQUE INDEX unique_service ON routes(host,device,service) WHERE service!='guidance';`);
+  db.close();
+  const srv = await start(t, { data: first.data, port: new URL(first.origin).port });
+  const jwt = srv.token();
+  const status = async () => (await post(srv, "status", owner.token)).json;
+  assert.deepEqual((await status()).browser, { version: 1, generation: 0 });
+  assert.ok((await status()).routes.some(r => r.id === host.id && !r.pending));
+  assert.equal((await post(srv, "link", opaque(), {
+    publicKey: genKey(), operator: true, services: ["host", "browser"],
+  })).status, 400);
+  const browser = await linkDevice(srv, jwt, { operator: true, services: ["browser"] });
+  assert.deepEqual((await post(srv, "status", browser.token)).json.browser, { version: 1, generation: 0 });
+  const executor = makeGrant(browser.id, operator.id, "browser").grant;
+  const approve = body => post(srv, "approve", owner.token, body);
+  assert.equal((await approve({ id: browser.id, trustOperator: true, routes: [executor] })).status, 403);
+  assert.equal((await approve({ id: browser.id, trustOperator: true })).status, 204);
+  assert.equal((await post(srv, "grant", owner.token, executor)).status, 403);
+  const web = await linkDevice(srv, jwt);
+  const tab = await linkDevice(srv, jwt);
+  const native = await linkDevice(srv, jwt);
+  const tools = await linkDevice(srv, jwt, { operator: true, services: ["tools", "tet", "storage"] });
+  const manager = await linkDevice(srv, jwt);
+  const sibling = await linkDevice(srv, jwt, { operator: true, services: ["host"] });
+  const other = await enrolled(srv, srv.token({ sub: "second" }));
+  assert.equal((await approve({ id: manager.id, manager: true })).status, 204);
+  assert.equal((await post(srv, "approve", manager.token, { id: sibling.id, trustOperator: true })).status, 204);
+  assert.equal((await approve({ id: web.id, session: true })).status, 204);
+  assert.equal((await approve({ id: native.id, routes: [makeGrant(operator.id, native.id, "host").grant] })).status, 204);
+  assert.equal((await approve({ id: tab.id, temporary: true,
+    routes: [makeGrant(operator.id, tab.id, "host").grant] })).status, 204);
+  assert.equal((await approve({ id: tools.id, trustOperator: true })).status, 204);
+  const viewer = makeGrant(browser.id, native.id, "browser").grant;
+  const change = { previous: digest(box), box: opaque(128), generation: 0, grants: [executor, viewer], withdraw: [] };
+  const commit = body => post(srv, "browser", owner.token, { ...change, ...body });
+  assert.equal((await post(srv, "browser", operator.token, change)).status, 403);
+  for (const peer of [web, tab, tools, sibling, other.owner, other.operator]) {
+    const invalid = makeGrant(browser.id, peer.id, "browser").grant;
+    assert.equal((await commit({ grants: [executor, invalid] })).status, 403);
+  }
+  assert.equal((await commit({ grants: [{ ...executor, placement: "open" }] })).status, 400);
+  assert.equal((await commit({ grants: [makeGrant(operator.id, owner.id, "host").grant] })).status, 403);
+  assert.equal((await commit({ previous: opaque() })).status, 409);
+  assert.deepEqual((await post(srv, "vault", owner.token)).json, { box });
+  assert.equal((await status()).browser.generation, 0);
+  assert.ok(!(await status()).routes.some(r => r.service === "browser"));
+  const contenders = await Promise.all([commit({}), commit({})]);
+  assert.deepEqual(contenders.map(r => r.status).sort(), [200, 409]);
+  assert.deepEqual(contenders.find(r => r.status === 200).json, { generation: 1 });
+  const write = { previous: digest(change.box), box: opaque(128) };
+  for (const body of [write, { ...write, generation: 0 }]) {
+    assert.equal((await post(srv, "vault", owner.token, body)).status, 409);
+  }
+  assert.equal((await post(srv, "vault", owner.token, { ...write, generation: 1 })).status, 204);
+  assert.equal((await commit({ generation: 1, previous: write.previous })).status, 409);
+  assert.equal((await commit({ previous: digest(write.box) })).status, 409);
+  assert.equal((await post(srv, "block", jwt, { id: operator.id })).status, 204);
+  assert.equal((await status()).browser.generation, 2);
+  assert.ok((await status()).routes.find(r => r.id === executor.id).pending);
+  await srv.stop();
+  const after = await start(t, { data: first.data, port: new URL(first.origin).port });
+  const snapshot = (await post(after, "status", native.token)).json;
+  assert.equal(snapshot.browser.generation, 2);
+  assert.equal(snapshot.routes.find(r => r.id === viewer.id).box, viewer.deviceBox);
+  assert.equal((await post(after, "vault", owner.token, { previous: digest(write.box), box })).status, 409);
+});
+
+// Changing placement must keep live channels, while a withdrawal must stop forwarding even on immediate regrant.
+test("Browser v2 subscriptions, sealed reassignment, withdrawal and retirement", { timeout: 15000 }, async t => {
+  const srv = await start(t);
+  const { owner, operator } = await enrolled(srv);
+  const browser = await linkDevice(srv, srv.token(), { operator: true, services: ["browser"] });
+  const box = opaque(128);
+  assert.equal((await post(srv, "vault", owner.token, { box })).status, 204);
+  assert.equal((await post(srv, "approve", owner.token, { id: browser.id, trustOperator: true })).status, 204);
+  const commit = (generation, grants, withdraw = []) =>
+    post(srv, "browser", owner.token, { generation, previous: digest(box), grants, withdraw });
+  const ownerGrant = makeGrant(browser.id, owner.id, "browser");
+  const executor = makeGrant(browser.id, operator.id, "browser");
+  assert.deepEqual((await commit(0, [ownerGrant.grant, executor.grant])).json, { generation: 1 });
+  const route = async (peer, id) => (await post(srv, "status", peer.token)).json.routes.find(r => r.id === id);
+  const web = await control(t, srv, owner, [], { web: true });
+  web.send({ type: "open", id: ownerGrant.id, token: ownerGrant.b, nonce: opaque(), wire: 2 });
+  assert.equal(await web.closed(), 4003);
+  assert.equal(await dialWs(t, srv.origin, { id: executor.id, token: executor.b, nonce: opaque() }).closed(), 4003);
+  const host = await control(t, srv, browser, ["browser"]);
+  const agent = await control(t, srv, operator, ["host", "tet"]);
+  const client = await control(t, srv, owner);
+  agent.send({ type: "subscribe", ids: [executor.id] });
+  assert.deepEqual((await host.event("watch")).services, ["browser"]);
+  host.send({ type: "hint", service: "browser" });
+  assert.equal((await agent.event("hint")).id, executor.id);
+  const viewer = await openChannel(client, host, ownerGrant);
+  const channel = await openChannel(agent, host, executor);
+  const from = await relay(t, srv, agent), to = await relay(t, srv, host);
+  for (const ep of [agent, host]) assert.equal((await ep.event("relayed")).channel, channel);
+  const updated = { ...executor.grant, hostBox: opaque(128), deviceBox: opaque(128) };
+  assert.equal((await commit(1, [{ ...updated, hostAuth: opaque() }])).status, 409);
+  assert.deepEqual((await commit(1, [updated])).json, { generation: 2 });
+  const managerRow = await route(owner, executor.id);
+  assert.equal(managerRow.generation, 2);
+  assert.equal(managerRow.hostBox, updated.hostBox);
+  assert.equal(managerRow.deviceBox, updated.deviceBox);
+  assert.equal((await route(owner, ownerGrant.id)).generation, 1);
+  for (const [peer, sealed] of [[browser, updated.hostBox], [operator, updated.deviceBox]]) {
+    const row = await route(peer, executor.id);
+    assert.equal(row.mode, "control");
+    assert.equal(row.box, sealed);
+    assert.equal(row.generation, 2);
+    assert.ok(!("hostBox" in row || "deviceBox" in row));
+  }
+  assert.equal((await post(srv, "revoke", owner.token, { id: executor.id })).status, 403);
+  const withdraw = [{ host: browser.id, device: operator.id }];
+  const replacement = makeGrant(browser.id, operator.id, "browser");
+  assert.equal((await commit(2, [replacement.grant])).status, 409);
+  assert.equal((await commit(2, [executor.grant], withdraw)).status, 409);
+  host.send({ type: "lease", channels: [viewer, channel], challenge: "refresh" });
+  assert.deepEqual((await host.event("lease")).channels, [viewer, channel]);
+  const packet = randomBytes(256);
+  packet.writeUInt32BE(channel);
+  packet[4] = 0;
+  from.ws.send(packet);
+  assert.deepEqual(await to.next(), packet);
+  assert.deepEqual((await commit(2, [replacement.grant], withdraw)).json, { generation: 3 });
+  assert.deepEqual((await host.event("watch")).services, []);
+  for (const ep of [host, agent]) assert.equal((await ep.event("closed")).channel, channel);
+  host.send({ type: "lease", channels: [viewer, channel], challenge: "withdraw" });
+  assert.deepEqual((await host.event("lease")).channels, [viewer]);
+  const pending = await route(browser, executor.id);
+  assert.ok(pending.pending && pending.box === null);
+  assert.equal((await post(srv, "retire", browser.token, { id: executor.id })).status, 204);
+  assert.equal(await route(browser, executor.id), undefined);
+  const active = await openChannel(agent, host, replacement);
+  for (const ep of [agent, host]) assert.equal((await ep.event("relayed")).channel, active);
+  from.ws.send(packet);
+  packet.writeUInt32BE(active);
+  from.ws.send(packet);
+  assert.deepEqual(await to.next(), packet);
+  assert.deepEqual((await commit(3, [], withdraw)).json, { generation: 4 });
+  assert.equal((await agent.event("closed")).reason, "revoked");
+  assert.equal((await commit(3, [executor.grant])).status, 409);
+});
+
 // Catches regressions in storage-only and 4-service operator handshakes, storage hint subscriptions, and 1-hop channel revocation.
 test("storage service supports storage-only and 4-service operators, hints and 1-hop channels", { timeout: 15000 }, async t => {
   const srv = await start(t);

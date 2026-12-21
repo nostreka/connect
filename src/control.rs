@@ -94,6 +94,8 @@ pub struct Endpoint {
     relay: Option<Port>,
     subscriptions: HashMap<String, (String, String)>,
     watched: Vec<String>,
+    // Keep the original hello even when this credential cannot run parallel tabs.
+    requested_web: bool,
     // One of several tabs of a remembered web recipient. Tabs never replace
     // each other and may hold their own channels on the same grant.
     web: bool,
@@ -215,7 +217,7 @@ impl State {
         } else {
             Vec::new()
         };
-        let web = match first.get("web") {
+        let requested_web = match first.get("web") {
             Some(flag) => flag.as_bool().ok_or(Error(400))?,
             None => false,
         };
@@ -231,6 +233,7 @@ impl State {
                     let mut seen = HashSet::with_capacity(services.len());
                     ensure(
                         d["operator"] == 1
+                            && !(requested_web && services.iter().any(|s| s == "browser"))
                             && services.len() <= crate::store::SERVICES.len()
                             && services
                                 .iter()
@@ -241,7 +244,7 @@ impl State {
                 // The hello only asks for tabs. The directory grants them to a
                 // remembered plain recipient: never an operator (route hosts are
                 // operators), manager, sidebar or temporary tab.
-                let web = web
+                let web = requested_web
                     && services.is_empty()
                     && d["operator"] == 0
                     && d["manager"] == 0
@@ -337,6 +340,7 @@ impl State {
                 relay: None,
                 subscriptions: HashMap::new(),
                 watched: Vec::new(),
+                requested_web,
                 web,
             },
         );
@@ -412,9 +416,10 @@ impl State {
                         .db
                         .prepare_cached(
                             "SELECT host,service FROM routes
-                            WHERE id=? AND device=? AND pending=0 AND service IN ('host','tet','storage')",
+                            WHERE id=? AND device=? AND pending=0 AND
+                            (service IN ('host','tet','storage') OR (service='browser' AND NOT ?))",
                         )?
-                        .query_row(params![route, ep.device], |row| {
+                        .query_row(params![route, ep.device, ep.requested_web], |row| {
                             Ok((row.get(0)?, row.get(1)?))
                         })
                         .optional()?;
@@ -632,6 +637,7 @@ impl Room {
         ensure(
             g.side == "device"
                 && client.device == g.device
+                && (g.service != "browser" || !client.requested_web)
                 && (g.service != "manage" || !client.web),
             403,
         )?;
