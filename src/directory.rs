@@ -120,7 +120,7 @@ impl Directory {
     pub async fn request(&self, req: Arc<Request>, wait: bool) -> Result<Reply> {
         let access = matches!(
             req.action.as_str(),
-            "remove" | "revoke" | "logout" | "block"
+            "remove" | "revoke" | "logout" | "block" | "browser"
         ) || req.action == "sync/commit" && req.body["op"] == "remove";
         if !matches!(req.action.as_str(), "read" | "sync/block") {
             return self.enqueue(access, move |s| s.request(&req, wait)).await;
@@ -594,6 +594,8 @@ impl State {
         let tier = self.tier(account)?;
         let mut result = self.store.dispatch(d, "status", body, tier)?;
         result["fleet"] = json!(1);
+        result["browser"] =
+            json!({"version": 1, "generation": self.store.browser_generation(account)?});
         result["wire"] = json!(2);
         result["instance"] = json!(self.instance);
         result["salt"] = json!(self.salt);
@@ -769,7 +771,13 @@ impl State {
                 return Ok(Reply::Json(Value::Null));
             }
         }
-        let value = if matches!(action, "remove" | "revoke" | "start" | "person") {
+        let value = if action == "browser" {
+            self.access(|s| {
+                let result = s.store.dispatch_in_transaction(&d, action, body, tier)?;
+                s.invalidate(account)?;
+                Ok(result)
+            })?
+        } else if matches!(action, "remove" | "revoke" | "start" | "person") {
             self.access_with_people(account, |s| {
                 let result = s.store.dispatch_in_transaction(&d, action, body, tier)?;
                 if action == "start" {
