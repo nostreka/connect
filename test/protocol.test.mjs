@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import assert from "node:assert/strict";
 import { createECDH, createHash, generateKeyPairSync, randomBytes, verify } from "node:crypto";
+import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http2";
@@ -552,6 +553,34 @@ test("update status reports live holder presence and failure reporters without e
 });
 
 // Blocking or removing a holder must wake waiting operators and leave the slot available.
+// Every client takes the STUN address from status. An account that turned it off must stop receiving it.
+test("built-in STUN reports the public address and each account can turn it off", { timeout: 10000 }, async t => {
+  const probe = createSocket("udp4").bind(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address();
+  await new Promise(resolve => probe.close(resolve));
+  const srv = await start(t, { limits: { CONNECT_STUN_PORT: String(port) } });
+  const client = createSocket("udp4").bind(0, "127.0.0.1");
+  t.after(() => client.close());
+  const request = Buffer.concat([Buffer.from("000100002112a442", "hex"), randomBytes(12)]);
+  client.send(request, port, "127.0.0.1");
+  const [reply] = await once(client, "message");
+  assert.equal(reply.readUInt16BE(26) ^ 0x2112, client.address().port);
+  assert.equal((reply.readUInt32BE(28) ^ 0x2112a442) >>> 0, 0x7f000001);
+
+  const { owner: manager, operator } = await enrolled(srv);
+  const status = async ({ token }) => (await post(srv, "status", token)).json;
+  const { stun, version } = await status(manager);
+  assert.equal(stun, "stun:127.0.0.1:" + port);
+  assert.equal((await post(srv, "stun", operator.token, { enabled: false })).status, 403);
+  const waiting = post(srv, "status", manager.token, { version, wait: true });
+  assert.equal((await post(srv, "stun", manager.token, { enabled: false })).status, 204);
+  assert.equal((await waiting).json.stunOff, true);
+  assert.equal((await status(manager)).stun, undefined);
+  assert.equal((await post(srv, "stun", manager.token, { enabled: true })).status, 204);
+  assert.equal((await status(manager)).stun, stun);
+});
+
 test("retiring an operator frees its update slot and wakes status polls", { timeout: 10000 }, async t => {
   const srv = await start(t);
   const { owner, operator } = await enrolled(srv);
@@ -1261,7 +1290,7 @@ test("offline account erasure closes access and purges the directory and encrypt
   try {
     assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
     assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
-    for (const table of ["accounts", "identities", "vaults", "devices", "sync_heads", "sync_blocks", "egress", "account_tiers", "account_updates"]) {
+    for (const table of ["accounts", "identities", "vaults", "devices", "sync_heads", "sync_blocks", "egress", "account_tiers", "account_updates", "stun_off"]) {
       const column = table === "accounts" ? "id" : "account";
       assert.equal(db.prepare(`SELECT 1 FROM ${table} WHERE ${column}=?`).get(srv.account), undefined);
     }
@@ -1315,6 +1344,7 @@ test("isolated recovery keeps only currently authorized access and matching live
   capture(copy, stale);
   assert.equal((await post(srv, "status", operator.token, { build: 41 })).status, 200);
   assert.equal((await post(srv, "updates", operator.token, { op: "take", build: 42 })).status, 204);
+  assert.equal((await post(srv, "stun", owner.token, { enabled: false })).status, 204);
   assert.equal((await post(srv, "block", other, { id: blocked.id })).status, 204);
   assert.equal((await post(srv, "revoke", owner.token, { id: tet.id })).status, 204);
   assert.equal((await op.event("closed")).channel, cut);

@@ -97,6 +97,9 @@ CREATE TABLE IF NOT EXISTS account_updates (
 CREATE TRIGGER IF NOT EXISTS free_update_slot AFTER DELETE ON devices BEGIN
   UPDATE account_updates SET holder=NULL, build=NULL WHERE account=OLD.account AND holder=OLD.id;
 END;
+CREATE TABLE IF NOT EXISTS stun_off (
+  account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS push_tokens (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   device TEXT UNIQUE NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
@@ -1009,6 +1012,27 @@ impl Store {
             None => Ok(None),
             Some((rev, epoch, raw)) => Ok(Some((rev, epoch, raw?))),
         }
+    }
+
+    pub fn stun_off(&self, account: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT 1 FROM stun_off WHERE account=?1")?
+            .exists([account])?)
+    }
+
+    // The choice covers every device on the account, so only a manager makes it.
+    pub fn set_stun(&self, d: &Value, body: &Value) -> Result<bool> {
+        let ctx = DeviceCtx::from_value(d)?;
+        ensure(ctx.manager && !ctx.is_pending(), 403)?;
+        let account = ctx.account.ok_or(Error(403))?;
+        ensure(body.as_object().is_some_and(|b| b.len() == 1), 400)?;
+        let sql = if body["enabled"].as_bool().ok_or(Error(400))? {
+            "DELETE FROM stun_off WHERE account=?1"
+        } else {
+            "INSERT OR IGNORE INTO stun_off VALUES(?1)"
+        };
+        Ok(self.db.execute(sql, [account])? != 0)
     }
 
     pub fn dispatch(&mut self, d: &Value, action: &str, body: &Value, tier: Tier) -> Result<Value> {

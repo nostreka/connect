@@ -39,5 +39,5 @@ COPY --from=sources-build /build/THIRD_PARTY_NOTICES /build/COPYRIGHT-library.ht
 COPY --from=sources-build /build/licenses/ ./licenses/
 ENV CONNECT_BIND=0.0.0.0 CONNECT_DATA_DIR=/data
 USER 1000:1000
-EXPOSE 8765
+EXPOSE 8765 3478/udp
 CMD ["nostreka-connect"]

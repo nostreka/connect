@@ -10,6 +10,7 @@ mod push;
 mod quota;
 mod relay;
 mod store;
+mod stun;
 mod sync;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
@@ -47,7 +48,7 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
 };
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 
 fn option(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.is_empty())
@@ -177,9 +178,25 @@ async fn start(
     if allowed.as_deref().is_some_and(|id| !valid_id(id)) {
         return Err(invalid("Invalid CONNECT_ALLOWED_ACCOUNT_ID"));
     }
-    let stun = option("CONNECT_STUN");
+    let mut stun = option("CONNECT_STUN");
     if stun.as_deref().is_some_and(|s| !valid_stun(s)) {
         return Err(invalid("Invalid CONNECT_STUN"));
+    }
+    let mut stun_socket = None;
+    if let Some(value) = option("CONNECT_STUN_PORT") {
+        let port = value.parse::<u16>().ok().filter(|n| *n > 0);
+        let port = port.ok_or_else(|| invalid("Invalid CONNECT_STUN_PORT"))?;
+        stun_socket = Some(UdpSocket::bind((listener.local_addr()?.ip(), port)).await?);
+        if stun.is_none() {
+            let origin = url::Url::parse(&origin).map_err(io::Error::other)?;
+            let own = format!("stun:{}:{port}", origin.host_str().unwrap_or_default());
+            stun = Some(own).filter(|s| valid_stun(s));
+        }
+        if stun.is_none() {
+            return Err(invalid(
+                "Set CONNECT_STUN to the public address of CONNECT_STUN_PORT",
+            ));
+        }
     }
     let proxy = option("CONNECT_PROXY_IP")
         .map(|v| v.parse::<IpAddr>())
@@ -237,6 +254,9 @@ async fn start(
     state.push = apns.is_some().then_some(queue);
     let directory = Directory::spawn(state, &path)
         .map_err(|_| io::Error::other("Cannot start directory workers"))?;
+    if let Some(socket) = stun_socket {
+        tokio::spawn(stun::serve(socket));
+    }
     if let Some(apns) = apns {
         tokio::spawn(push::run(apns, deliveries, directory.clone()));
     }

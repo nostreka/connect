@@ -602,7 +602,11 @@ impl State {
         sync::decorate(&self.store.db, d, &mut result)?;
         if result["routes"].is_array() {
             if let Some(s) = &self.stun {
-                result["stun"] = json!(s);
+                if self.store.stun_off(account)? {
+                    result["stunOff"] = json!(true);
+                } else {
+                    result["stun"] = json!(s);
+                }
             }
             let room = self.room(account)?;
             room.routes(&mut result["routes"]);
@@ -698,6 +702,12 @@ impl State {
         let tier = self.tier(account)?;
         if action == "updates" {
             if self.access(|s| s.store.update_slot(&d, body))? {
+                self.changed(account, action);
+            }
+            return Ok(Reply::Json(Value::Null));
+        }
+        if action == "stun" {
+            if self.store.set_stun(&d, body)? {
                 self.changed(account, action);
             }
             return Ok(Reply::Json(Value::Null));
