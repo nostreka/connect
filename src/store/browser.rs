@@ -1,4 +1,4 @@
-// SPDX-License-License-Identifier: MPL-2.0
+// SPDX-License-Identifier: MPL-2.0
 use super::*;
 
 impl Store {
