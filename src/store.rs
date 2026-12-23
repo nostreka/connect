@@ -1736,15 +1736,27 @@ impl Store {
     ) -> Result<()> {
         ensure(ctx.manager, 403)?;
         let id = body["id"].as_str().ok_or(Error(400))?;
+        let routes = body["routes"].as_array().ok_or(Error(400))?;
         ensure(
-            body["routes"].is_array() && body.as_object().is_some_and(|o| o.len() == 2),
+            body.as_object().is_some_and(|o| o.len() == 2)
+                && routes.len() <= (tier.devices as usize).saturating_mul(SERVICES.len())
+                && routes.iter().all(|r| r["device"] == id),
             400,
         )?;
         self.run_tx(in_tx, |this| {
             this.db
                 .execute("UPDATE devices SET vaulted=1 WHERE id=?", [ctx.id])?;
             this.identify_at(id, account, tier.devices, now_ms)?;
-            this.approve(ctx, account, body, tier, now_ms, true)
+            // A computer without any host to reach yet still moves to its own key.
+            let count = this.db.execute(
+                "UPDATE devices SET expires=NULL, approvedBy=?1 WHERE id=?2 AND operator=0",
+                params![ctx.id, id],
+            )?;
+            ensure(count == 1, 403)?;
+            for route in routes {
+                this.add_route_inner(ctx, account, route, tier.guidance_routes, None)?;
+            }
+            Ok(())
         })
     }
 

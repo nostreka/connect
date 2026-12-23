@@ -569,6 +569,7 @@ test("a computer continues under a new key and the owner's key leaves the device
   assert.equal((await adopt(home.token, { id: computer.id, routes: [grant] })).status, 403);
   assert.equal((await adopt(owner.token, { id: stranger.id, routes: [{ ...grant, device: stranger.id }] })).status, 409);
   assert.equal((await adopt(owner.token, { id: computer.id, routes: [grant], manager: true })).status, 400);
+  assert.equal((await adopt(owner.token, { id: computer.id, routes: [makeGrant(home.id, owner.id, "storage").grant] })).status, 400);
   const list = async () => (await post(srv, "fleet", srv.token())).json.devices.map(d => d.id);
   assert.ok((await list()).includes(owner.id));
 
@@ -576,6 +577,9 @@ test("a computer continues under a new key and the owner's key leaves the device
   assert.deepEqual((await list()).sort(), [home.id, computer.id].sort());
   assert.equal((await post(srv, "block", srv.token(), { id: owner.id })).status, 404);
   assert.equal((await post(srv, "status", owner.token)).json.manager, true);
+  const bare = await pending();
+  assert.equal((await adopt(owner.token, { id: bare.id, routes: [] })).status, 204);
+  assert.equal((await post(srv, "status", bare.token)).json.status, "connected");
 
   const peer = await linkDevice(srv, srv.token(), { operator: true, services: ["storage"] });
   assert.equal((await post(srv, "approve", owner.token, { id: peer.id, trustOperator: true })).status, 204);
