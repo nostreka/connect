@@ -147,6 +147,7 @@ impl Store {
         ctx: &DeviceCtx<'_>,
         account: &str,
         roster: &[RosterRow],
+        overview: bool,
     ) -> Result<Value> {
         let mut state = self.account_updates(account)?;
         let newest = roster
@@ -160,7 +161,7 @@ impl Store {
         let failed_builds: Vec<i64> = state.failed.iter().map(|f| f.build).collect();
         let mut result = json!({"busy": state.holder.is_some(), "failedBuilds": failed_builds});
         let services: Vec<String> = serde_json::from_str(ctx.services)?;
-        if ctx.manager || services.iter().any(|s| s == "tet") {
+        if overview || services.iter().any(|s| s == "tet") {
             result["holder"] = state
                 .holder
                 .map_or(Value::Null, |id| json!({"id": id, "build": state.build}));

@@ -296,6 +296,7 @@ impl App {
             | "push" => 1024,
             "write" if raw => 12 * MIB,
             "browser" => 2 * MIB,
+            "adopt" => MIB,
             "start" | "write" | "remove" | "approve" => 16 * MIB + 512 * 1024,
             _ => SMALL,
         };

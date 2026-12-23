@@ -552,6 +552,55 @@ test("update status reports live holder presence and failure reporters without e
   assert.deepEqual((await post(srv, "status", peer.token)).json.updates, { busy: false, failedBuilds: [] });
 });
 
+// The first computer must be able to leave the owner's key in the vault. Its replacement sees the whole
+// account but nobody's sealed grants, and nobody can block the owner's key by mistake.
+test("a computer continues under a new key and the owner's key leaves the device list", async t => {
+  const srv = await start(t);
+  const { owner, operator: home } = await enrolled(srv);
+  const pending = async () => {
+    const token = opaque(), publicKey = genKey();
+    const { json } = await post(srv, "link", token, { publicKey });
+    return { id: json.id, token, publicKey };
+  };
+  const computer = await pending();
+  const { grant } = makeGrant(home.id, computer.id, "host");
+  const adopt = (token, body) => post(srv, "adopt", token, body);
+  const stranger = await linkDevice(srv, srv.token({ sub: "user_other" }));
+  assert.equal((await adopt(home.token, { id: computer.id, routes: [grant] })).status, 403);
+  assert.equal((await adopt(owner.token, { id: stranger.id, routes: [{ ...grant, device: stranger.id }] })).status, 409);
+  assert.equal((await adopt(owner.token, { id: computer.id, routes: [grant], manager: true })).status, 400);
+  assert.equal((await adopt(owner.token, { id: computer.id, routes: [makeGrant(home.id, owner.id, "storage").grant] })).status, 400);
+  const list = async () => (await post(srv, "fleet", srv.token())).json.devices.map(d => d.id);
+  assert.ok((await list()).includes(owner.id));
+
+  assert.equal((await adopt(owner.token, { id: computer.id, routes: [grant] })).status, 204);
+  assert.deepEqual((await list()).sort(), [home.id, computer.id].sort());
+  assert.equal((await post(srv, "block", srv.token(), { id: owner.id })).status, 404);
+  assert.equal((await post(srv, "status", owner.token)).json.manager, true);
+  const bare = await pending();
+  assert.equal((await adopt(owner.token, { id: bare.id, routes: [] })).status, 204);
+  assert.equal((await post(srv, "status", bare.token)).json.status, "connected");
+
+  const peer = await linkDevice(srv, srv.token(), { operator: true, services: ["storage"] });
+  assert.equal((await post(srv, "approve", owner.token, { id: peer.id, trustOperator: true })).status, 204);
+  const shared = makeGrant(peer.id, home.id, "storage").grant;
+  assert.equal((await post(srv, "grant", owner.token, shared)).status, 204);
+  const narrow = (await post(srv, "status", computer.token)).json;
+  assert.deepEqual([narrow.manager, narrow.updates, narrow.devices.length, narrow.routes.length], [false, undefined, 1, 1]);
+  const wide = (await post(srv, "status", computer.token, { overview: true })).json;
+  assert.equal(wide.manager, false);
+  assert.equal(wide.devices.find(d => d.id === owner.id).vaulted, true);
+  assert.ok(wide.devices.some(d => d.id === peer.id) && peer.id in wide.updates.builds);
+  assert.equal(wide.routes.find(r => r.id === grant.id).box, grant.deviceBox);
+  assert.equal(wide.routes.find(r => r.id === shared.id).box, null);
+  assert.equal((await post(srv, "revoke", computer.token, { id: shared.id })).status, 404);
+
+  const phone = await linkDevice(srv, srv.token());
+  const visit = makeGrant(home.id, phone.id, "host").grant;
+  assert.equal((await post(srv, "approve", owner.token, { id: phone.id, session: true, routes: [visit] })).status, 204);
+  assert.equal((await post(srv, "status", phone.token, { overview: true })).json.devices.length, 1);
+});
+
 // Blocking or removing a holder must wake waiting operators and leave the slot available.
 // Every client takes the STUN address from status. An account that turned it off must stop receiving it.
 test("built-in STUN reports the public address and each account can turn it off", { timeout: 10000 }, async t => {
