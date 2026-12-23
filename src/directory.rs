@@ -599,6 +599,7 @@ impl State {
         result["wire"] = json!(2);
         result["peer"] = json!(1);
         result["sessionManage"] = json!(1);
+        result["browserSessions"] = json!(1);
         result["instance"] = json!(self.instance);
         result["salt"] = json!(self.salt);
         sync::decorate(&self.store.db, d, &mut result)?;
