@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS devices (
   expires INTEGER, account TEXT, manager INTEGER NOT NULL DEFAULT 0,
   operator INTEGER NOT NULL DEFAULT 0, services TEXT NOT NULL DEFAULT '[]',
   blocked INTEGER NOT NULL DEFAULT 0, temporaryUntil INTEGER,
-  approvedBy TEXT, keyBox TEXT, keySender TEXT, sessionLastUsed INTEGER, build INTEGER
+  approvedBy TEXT, keyBox TEXT, keySender TEXT, sessionLastUsed INTEGER, build INTEGER,
+  vaulted INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS membership ON devices(account);
 CREATE INDEX IF NOT EXISTS pending ON devices(expires);
@@ -213,6 +214,7 @@ struct RosterRow {
     sidebar: bool,
     session_last_used: Option<i64>,
     build: Option<i64>,
+    vaulted: bool,
 }
 
 struct RouteRef {
@@ -514,6 +516,9 @@ impl Store {
         if !fields.contains("build") {
             db.execute_batch("ALTER TABLE devices ADD COLUMN build INTEGER")?;
         }
+        if !fields.contains("vaulted") {
+            db.execute_batch("ALTER TABLE devices ADD COLUMN vaulted INTEGER NOT NULL DEFAULT 0")?;
+        }
         if fields.contains("web") {
             db.execute_batch(
                 "DELETE FROM devices WHERE web!=0; ALTER TABLE devices DROP COLUMN web;",
@@ -611,7 +616,7 @@ impl Store {
     fn roster(&self, account: &str, now_ms: i64) -> Result<Vec<RosterRow>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT id, publicKey, expires, approvedBy, manager, operator, blocked, \
-             services, keyBox IS NOT NULL AS sidebar, sessionLastUsed, build \
+             services, keyBox IS NOT NULL AS sidebar, sessionLastUsed, build, vaulted \
              FROM devices WHERE account = ?1 AND (expires IS NULL OR expires > ?2) ORDER BY rowid",
         )?;
         let rows = stmt.query_map(params![account, now_ms], |row| {
@@ -627,6 +632,7 @@ impl Store {
                 sidebar: row.get(8)?,
                 session_last_used: row.get(9)?,
                 build: row.get(10)?,
+                vaulted: row.get(11)?,
             })
         })?;
         let mut out = Vec::new();
@@ -763,7 +769,8 @@ impl Store {
             let active: i64 = this
                 .db
                 .prepare_cached(
-                    "SELECT COUNT(*) FROM devices WHERE account = ?1 AND (expires IS NULL OR expires > ?2)",
+                    "SELECT COUNT(*) FROM devices WHERE account = ?1 AND vaulted=0
+                     AND (expires IS NULL OR expires > ?2)",
                 )?
                 .query_row(params![account, now_ms], |row| row.get(0))?;
             ensure(active < max_devices, 429)?;
@@ -776,7 +783,7 @@ impl Store {
 
     pub fn fleet(&self, account: &str, online: impl Fn(&str) -> bool) -> Result<Value> {
         let mut stmt = self.db.prepare_cached(
-            "SELECT id, blocked FROM devices WHERE account=?1 AND (expires IS NULL OR expires>?2)
+            "SELECT id, blocked FROM devices WHERE account=?1 AND vaulted=0 AND (expires IS NULL OR expires>?2)
              AND (temporaryUntil IS NULL OR temporaryUntil>?2) ORDER BY rowid",
         )?;
         let devices = stmt
@@ -827,7 +834,7 @@ impl Store {
     pub fn block(&self, account: &str, id: &str) -> Result<()> {
         let count = self.db.execute(
             "UPDATE devices SET blocked=1, manager=0, expires=NULL, temporaryUntil=NULL
-             WHERE account=? AND id=? AND (expires IS NULL OR expires>?)",
+             WHERE account=? AND id=? AND vaulted=0 AND (expires IS NULL OR expires>?)",
             params![account, id, now()],
         )?;
         ensure(count == 1, 404)?;
@@ -1061,7 +1068,7 @@ impl Store {
     ) -> Result<Value> {
         let ctx = DeviceCtx::from_value(d)?;
         match action {
-            "status" => return self.status(&ctx, now_ms),
+            "status" => return self.status(&ctx, body["overview"] == true, now_ms),
             "cancel" => {
                 ensure(ctx.is_pending(), 409)?;
                 self.db
@@ -1086,6 +1093,10 @@ impl Store {
             }
             "remove" => {
                 self.remove(&ctx, account, body, now_ms, in_tx)?;
+                Ok(Value::Null)
+            }
+            "adopt" => {
+                self.adopt(&ctx, account, body, tier, now_ms, in_tx)?;
                 Ok(Value::Null)
             }
             "person" => self.consent(&ctx, account, body, tier.devices),
@@ -1197,7 +1208,7 @@ impl Store {
         }
     }
 
-    fn routes(&self, ctx: &DeviceCtx<'_>, account: &str) -> Result<Vec<Value>> {
+    fn routes(&self, ctx: &DeviceCtx<'_>, account: &str, overview: bool) -> Result<Vec<Value>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT r.id, r.host, r.device, r.service, r.issuer, r.pending, s.publicKey AS sender, \
                CASE WHEN r.host=?1 THEN r.hostBox WHEN r.device=?1 THEN r.deviceBox END AS box, \
@@ -1205,7 +1216,7 @@ impl Store {
              FROM routes r JOIN devices h ON h.id=r.host LEFT JOIN devices s ON r.issuer=s.id \
              WHERE h.account=?2 AND (?3 OR r.host=?1 OR r.device=?1)",
         )?;
-        let rows = stmt.query_map(params![ctx.id, account, i64::from(ctx.manager)], |row| {
+        let rows = stmt.query_map(params![ctx.id, account, i64::from(overview)], |row| {
             let mut route = json!({
                 "id": row.get::<_, String>(0)?,
                 "host": row.get::<_, String>(1)?,
@@ -1233,7 +1244,7 @@ impl Store {
         Ok(out)
     }
 
-    fn status(&self, ctx: &DeviceCtx<'_>, now_ms: i64) -> Result<Value> {
+    fn status(&self, ctx: &DeviceCtx<'_>, overview: bool, now_ms: i64) -> Result<Value> {
         let Some(account) = ctx.account else {
             return Ok(json!({ "status": "sign-in" }));
         };
@@ -1242,20 +1253,29 @@ impl Store {
             return Ok(json!({ "status": if current.is_some() { "pending" } else { "first" } }));
         }
 
-        let routes = self.routes(ctx, account)?;
+        // An installed computer can look at the whole account. It still gets only
+        // its own sealed grants and cannot change anyone's access.
+        let installed = !ctx.operator && self.find(ctx.id)?.is_some_and(|d| !d.session);
+        let overview = ctx.manager || (overview && installed);
+        let routes = self.routes(ctx, account, overview)?;
         let mut devices = Vec::new();
         let mut sync_available = false;
         let roster = self.roster(account, now_ms)?;
         let mut map = Map::new();
+        if overview || ctx.operator {
+            map.insert(
+                "updates".into(),
+                self.updates(ctx, account, &roster, overview)?,
+            );
+        }
         if ctx.manager || ctx.operator {
-            map.insert("updates".into(), self.updates(ctx, account, &roster)?);
             map.insert("people".into(), self.people(ctx, account)?);
         }
         for row in roster {
             if ctx.approved_by == Some(&row.id) && row.manager && row.sidebar && !row.blocked {
                 sync_available = true;
             }
-            let visible = ctx.manager
+            let visible = overview
                 || row.id == ctx.id
                 || (ctx.key_box.is_some() && row.sidebar)
                 || (ctx.operator
@@ -1280,6 +1300,9 @@ impl Store {
                 "blocked": row.blocked,
                 "services": services,
             });
+            if row.vaulted {
+                device["vaulted"] = json!(true);
+            }
             if let Some(last_used) = row.session_last_used {
                 device["session"] = json!(true);
                 device["lastUsed"] = json!(last_used);
@@ -1291,11 +1314,7 @@ impl Store {
         map.insert("manager".into(), json!(ctx.manager));
         map.insert("devices".into(), Value::Array(devices));
         map.insert("routes".into(), Value::Array(routes));
-        if sync_available
-            && !ctx.operator
-            && ctx.key_box.is_none()
-            && self.find(ctx.id)?.is_some_and(|d| !d.session)
-        {
+        if sync_available && installed && ctx.key_box.is_none() {
             map.insert("syncAvailable".into(), json!(true));
         }
         if ctx.operator {
@@ -1701,6 +1720,31 @@ impl Store {
                     .execute(params![k, ctx.public_key, id])?;
             }
             Ok(())
+        })
+    }
+
+    // The owner's computer continues under a new key. The owner's own key stays
+    // only in the vault, so it is no longer a computer that can be lost.
+    fn adopt(
+        &mut self,
+        ctx: &DeviceCtx<'_>,
+        account: &str,
+        body: &Value,
+        tier: Tier,
+        now_ms: i64,
+        in_tx: bool,
+    ) -> Result<()> {
+        ensure(ctx.manager, 403)?;
+        let id = body["id"].as_str().ok_or(Error(400))?;
+        ensure(
+            body["routes"].is_array() && body.as_object().is_some_and(|o| o.len() == 2),
+            400,
+        )?;
+        self.run_tx(in_tx, |this| {
+            this.db
+                .execute("UPDATE devices SET vaulted=1 WHERE id=?", [ctx.id])?;
+            this.identify_at(id, account, tier.devices, now_ms)?;
+            this.approve(ctx, account, body, tier, now_ms, true)
         })
     }
 
