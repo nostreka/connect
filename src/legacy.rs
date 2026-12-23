@@ -71,7 +71,7 @@ impl State {
         };
         let is_host = grant.side == "host";
         ensure(
-            !matches!(grant.service.as_str(), "manage" | "browser")
+            !matches!(grant.service.as_str(), "manage" | "browser" | "peer")
                 && (is_host || hello.with_tet.is_none()),
             403,
         )?;

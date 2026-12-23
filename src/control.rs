@@ -96,6 +96,7 @@ pub struct Endpoint {
     watched: Vec<String>,
     // Keep the original hello even when this credential cannot run parallel tabs.
     requested_web: bool,
+    peer: bool,
     // One of several tabs of a remembered web recipient. Tabs never replace
     // each other and may hold their own channels on the same grant.
     web: bool,
@@ -113,6 +114,8 @@ impl Endpoint {
             // Host management targets any operator running Seszat (`host` or `tet`).
             // Each channel still needs its own distinct route, proof and encrypted binding.
             "manage" => self.services.iter().any(|s| s == "host" || s == "tet"),
+            // Presence includes older hosts so an open can report upgrade_required.
+            "peer" => !self.requested_web && self.services.iter().any(|s| s == "host"),
             _ => self.services.iter().any(|s| s == service),
         }
     }
@@ -341,6 +344,7 @@ impl State {
                 subscriptions: HashMap::new(),
                 watched: Vec::new(),
                 requested_web,
+                peer: first["peer"] == 1,
                 web,
             },
         );
@@ -637,6 +641,7 @@ impl Room {
         ensure(
             g.side == "device"
                 && client.device == g.device
+                && (g.service != "peer" || (client.peer && client.serves(&g.device, "peer")))
                 && (g.service != "browser" || !client.requested_web)
                 && (g.service != "manage" || !client.web),
             403,
@@ -685,6 +690,9 @@ impl Room {
                 "offline"
             });
         };
+        if g.service == "peer" && !operator.peer {
+            return refuse("upgrade_required");
+        }
         if self.legacy.contains_key(route) {
             return refuse("busy");
         }

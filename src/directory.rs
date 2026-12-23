@@ -597,6 +597,7 @@ impl State {
         result["browser"] =
             json!({"version": 1, "generation": self.store.browser_generation(account)?});
         result["wire"] = json!(2);
+        result["peer"] = json!(1);
         result["instance"] = json!(self.instance);
         result["salt"] = json!(self.salt);
         sync::decorate(&self.store.db, d, &mut result)?;

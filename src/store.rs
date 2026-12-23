@@ -1441,6 +1441,7 @@ impl Store {
             .ok_or(Error(400))?;
         let guidance = service == "guidance";
         let manage = service == "manage";
+        let peer = service == "peer";
         ensure((service == "browser") == browser_generation.is_some(), 403)?;
         if browser_generation.is_some() {
             // Only the eight ordinary route fields. Assignments stay sealed.
@@ -1455,7 +1456,7 @@ impl Store {
                 && valid_id(device_auth)
                 && host_id != device_id_str
                 && host_auth != device_auth
-                && (guidance || manage || SERVICES.contains(&service))
+                && (guidance || manage || peer || SERVICES.contains(&service))
                 && encoded(host_box, 80, limit)
                 && encoded(device_box, 80, limit),
             400,
@@ -1487,6 +1488,8 @@ impl Store {
         let host_services: Vec<String> = serde_json::from_str(&host.services)?;
         let host_offers = if guidance {
             host_services.iter().any(|s| s == "tet")
+        } else if peer {
+            host_services.iter().any(|s| s == "host") && !host.session
         } else if manage {
             host_services.iter().any(|s| s == "host" || s == "tet")
         } else {
@@ -1544,6 +1547,15 @@ impl Store {
                     403,
                 )?;
             }
+        } else if peer {
+            let offers: Vec<String> = serde_json::from_str(&client.services)?;
+            ensure(
+                client.operator != 0
+                    && !client.session
+                    && client.approved_by.as_deref() == Some(ctx.id)
+                    && offers.iter().any(|s| s == "host"),
+                403,
+            )?;
         } else if service == "tools" {
             let client_services: Vec<String> = serde_json::from_str(&client.services)?;
             ensure(
