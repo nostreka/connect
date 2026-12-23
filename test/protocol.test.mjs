@@ -1110,25 +1110,27 @@ test("session use slides the idle limit and expiry withdraws every route", { tim
   const srv = await start(t, { limits: { CONNECT_TEST_SESSION_IDLE_MS: String(idle) } });
   const { owner, operator } = await enrolled(srv);
   const jwt = srv.token();
-  const op = await control(t, srv, operator, ["host", "tet"]);
-  const status = async device => (await post(srv, "status", device.token)).json;
+  const capable = { sessionManage: 1 };
+  const op = await control(t, srv, operator, ["host", "tet"], capable);
+  const status = async device => (await post(srv, "status", device.token, capable)).json;
   const roster = async () => (await status(owner)).devices;
   const desktop = await linkDevice(srv, jwt);
   assert.equal((await post(srv, "approve", owner.token, { id: desktop.id,
     routes: [makeGrant(operator.id, desktop.id, "host").grant] })).status, 204);
   const session = async () => {
     const client = await linkDevice(srv, jwt);
-    const routes = ["host", "tet"].map(service => makeGrant(operator.id, client.id, service));
+    const routes = ["host", "tet", "manage"].map(service => makeGrant(operator.id, client.id, service));
+    routes[2].grant.sessionManage = 1;
     assert.equal((await post(srv, "approve", owner.token, { id: client.id, session: true,
       routes: routes.map(r => r.grant) })).status, 204);
     const me = (await status(client)).devices[0];
     assert.equal(me.session, true);
     assert.ok(me.lastUsed > 0);
-    return { client, routes, approved: me.lastUsed, socket: await control(t, srv, client, [], { web: true }) };
+    return { client, routes, approved: me.lastUsed, socket: await control(t, srv, client, [], { web: true, ...capable }) };
   };
   const active = await session(), tab = await session();
   await delay(10); // Past one simulated hour in the three-second trial.
-  const background = await openChannel(tab.socket, op, tab.routes[0], { background: true });
+  const background = await openChannel(tab.socket, op, tab.routes[2], { background: true });
   const channel = await openChannel(active.socket, op, active.routes[0]);
   assert.ok((await status(active.client)).devices[0].lastUsed > active.approved);
   op.send({ type: "use", channel: background });
@@ -1156,7 +1158,7 @@ test("session use slides the idle limit and expiry withdraws every route", { tim
   assert.equal(devices.some(d => d.id === tab.client.id), false);
   for (const { id } of [owner, operator, desktop]) assert.equal(devices.find(d => d.id === id).session, undefined);
   const pending = (await status(operator)).routes.filter(r => r.device === tab.client.id);
-  assert.equal(pending.length, 2);
+  assert.equal(pending.length, 3);
   assert.ok(pending.every(r => r.pending && !r.box));
   for (const { id, b } of tab.routes) {
     assert.equal(await dialWs(t, srv.origin, { id, token: b, nonce: opaque() }).closed(), 4003);
@@ -1165,7 +1167,7 @@ test("session use slides the idle limit and expiry withdraws every route", { tim
   assert.equal((await status(operator)).routes.some(r => r.device === tab.client.id), false);
 });
 
-// Sessions stay content-only and repeated requests within the same hour must not rewrite last use.
+// Sessions cannot receive desktop grants and repeated requests within the same hour must not rewrite last use.
 test("session approval excludes elevated roles and only recipient route requests count", async t => {
   const srv = await start(t);
   const { owner, operator } = await enrolled(srv);
@@ -1779,8 +1781,136 @@ test("peer grants require native work hosts and retire in both directions", { ti
   }
 });
 
-// Catches regressions in v2 `manage` channel routing over existing host/tet operators, independent revocation, and rejection on web sockets and legacy relay.
-test("manage service opens over host/tet control sockets, revokes independently, and rejects web and legacy", { timeout: 15000 }, async t => {
+// A session management envelope must never reach an unapproved recipient or an older route parser.
+test("session management requires a separate grant from the approving owner", async t => {
+  const srv = await start(t);
+  const { owner, operator } = await enrolled(srv);
+  const approve = (device, options) => post(srv, "approve", owner.token, { id: device.id, ...options });
+  const grant = (device, issuer = owner) => post(srv, "grant", issuer.token, {
+    ...makeGrant(operator.id, device.id, "manage").grant, sessionManage: 1,
+  });
+  const phone = await linkDevice(srv, srv.token());
+  const conversation = makeGrant(operator.id, phone.id, "host");
+  assert.equal((await grant(phone)).status, 403);
+  assert.equal((await approve(phone, { session: true, routes: [conversation.grant] })).status, 204);
+  assert.equal((await grant(phone, phone)).status, 400);
+  const temporary = await linkDevice(srv, srv.token());
+  assert.equal((await approve(temporary, { temporary: true,
+    routes: [{ ...makeGrant(operator.id, temporary.id, "manage").grant, sessionManage: 1 }] })).status, 403);
+  assert.equal((await approve(temporary, { temporary: true,
+    routes: [makeGrant(operator.id, temporary.id, "host").grant] })).status, 204);
+  const other = await linkDevice(srv, srv.token());
+  assert.equal((await approve(other, { manager: true })).status, 204);
+  const visitor = await linkDevice(srv, srv.token());
+  assert.equal((await post(srv, "approve", other.token, { id: visitor.id, session: true })).status, 204);
+  const foreignJwt = srv.token({ sub: "second", sid: "elsewhere" });
+  const foreign = await enrolled(srv, foreignJwt);
+  const stranger = await linkDevice(srv, foreignJwt);
+  assert.equal((await post(srv, "approve", foreign.owner.token, { id: stranger.id, session: true })).status, 204);
+  for (const device of [temporary, other, visitor, stranger]) {
+    assert.equal((await grant(device)).status, 403);
+  }
+  const op = await linkDevice(srv, srv.token(), { operator: true, services: ["host"] });
+  assert.equal((await approve(op, { trustOperator: true })).status, 204);
+  assert.equal((await grant(op)).status, 403);
+  const installed = await linkDevice(srv, srv.token());
+  assert.equal((await approve(installed, { routes: [makeGrant(operator.id, installed.id, "host").grant] })).status, 204);
+  assert.equal((await grant(installed)).status, 403);
+  const status = async (device, options) => (await post(srv, "status", device.token, options)).json;
+  assert.equal((await status(owner)).sessionManage, 1);
+  const capable = { sessionManage: 1 };
+  assert.deepEqual((await status(phone, capable)).routes.map(r => r.id), [conversation.id]);
+  assert.equal((await grant(phone)).status, 204);
+  for (const device of [owner, operator, phone]) {
+    const old = await status(device, { sync: 2 });
+    assert.ok(old.routes.some(r => r.id === conversation.id));
+    assert.ok(!old.routes.some(r => r.service === "manage"));
+    const current = await status(device, capable);
+    const route = current.routes.find(r => r.service === "manage");
+    assert.equal(route.sessionManage, 1);
+    assert.equal(route.device, phone.id);
+  }
+});
+
+// Withdrawal must stop direct leases and relayed traffic, including every tab sharing the session.
+test("management needs capable endpoints and ends on withdrawal, removal or blocking", { timeout: 15000 }, async t => {
+  const srv = await start(t);
+  const jwt = srv.token();
+  const { owner, operator } = await enrolled(srv, jwt);
+  const capable = { sessionManage: 1 };
+  const guest = await linkDevice(srv, jwt);
+  assert.equal((await post(srv, "approve", owner.token, { id: guest.id, session: true,
+    routes: [makeGrant(operator.id, guest.id, "host").grant] })).status, 204);
+  for (const action of ["remove", "block", "revoke"]) {
+    const web = action !== "remove";
+    const client = await linkDevice(srv, jwt);
+    const route = makeGrant(operator.id, client.id, "manage");
+    const conversation = makeGrant(operator.id, client.id, "host");
+    assert.equal((await post(srv, "approve", owner.token, {
+      id: client.id, session: true, routes: [conversation.grant, { ...route.grant, ...capable }],
+    })).status, 204);
+    const open = socket => socket.send({ type: "open", id: route.id, token: route.b, nonce: opaque(), wire: 2 });
+    const old = await control(t, srv, client, [], { web });
+    await control(t, srv, operator, ["host"], capable);
+    open(old);
+    assert.equal((await old.event("refused")).reason, "upgrade_required");
+    await control(t, srv, operator, ["host"]);
+    const socket = await control(t, srv, client, [], { web, ...capable });
+    open(socket);
+    assert.equal((await socket.event("refused")).reason, "upgrade_required");
+    const op = await control(t, srv, operator, ["host"], capable);
+    const visitor = await control(t, srv, guest, [], capable);
+    open(visitor);
+    assert.equal(await visitor.closed(), 4003);
+    const channels = new Set([await openChannel(socket, op, route)]);
+    let data;
+    if (web) {
+      const tab = await control(t, srv, client, [], { web, ...capable });
+      const channel = await openChannel(tab, op, route);
+      channels.add(channel);
+      data = await relay(t, srv, tab);
+      const to = await relay(t, srv, op);
+      assert.equal((await tab.event("relayed")).channel, channel);
+      assert.equal((await op.event("relayed")).channel, channel);
+      const packet = randomBytes(64);
+      packet.writeUInt32BE(channel);
+      packet[4] = 0;
+      data.ws.send(packet);
+      assert.deepEqual(await to.next(), packet);
+    }
+    const lease = async () => {
+      op.send({ type: "lease", channels: [...channels], challenge: "check" });
+      return (await op.event("lease")).channels;
+    };
+    assert.deepEqual(await lease(), [...channels]);
+    const id = action === "revoke" ? route.id : client.id;
+    assert.equal((await post(srv, action, action === "block" ? jwt : owner.token, { id })).status, 204);
+    if (action === "revoke") {
+      assert.equal((await socket.event("closed")).code, 4003);
+      open(socket);
+      assert.equal((await socket.event("refused")).reason, "revoked");
+    } else {
+      assert.equal(await socket.closed(), 4003);
+      if (data) assert.equal(await data.closed(), 4003);
+    }
+    const closed = new Set();
+    for (let i = 0; i < channels.size; i++) {
+      const event = await op.event("closed");
+      assert.equal(event.code, 4003);
+      closed.add(event.channel);
+    }
+    assert.deepEqual(closed, channels);
+    assert.deepEqual(await lease(), []);
+    if (action === "revoke") assert.ok(await openChannel(socket, op, conversation));
+    assert.ok(!(await post(srv, "status", operator.token)).json.routes.some(r => r.id === route.id));
+    const pending = (await post(srv, "status", operator.token, capable)).json.routes.find(r => r.id === route.id);
+    assert.ok(pending.pending && !pending.box && pending.sessionManage === 1);
+    assert.equal((await post(srv, "retire", operator.token, { id: route.id })).status, 204);
+  }
+});
+
+// Desktop grants must remain usable without negotiation and inaccessible on web sockets and the legacy relay.
+test("desktop management opens over host/tet control sockets, revokes independently, and rejects web and legacy", { timeout: 15000 }, async t => {
   const srv = await start(t);
   const jwt = srv.token();
   const owner = await linkDevice(srv, jwt);
@@ -1808,8 +1938,8 @@ test("manage service opens over host/tet control sockets, revokes independently,
     assert.equal(entry?.mode, "control");
   }
 
-  // Remembered web sockets and legacy /v1/relay cannot open a `manage` route.
-  const webEp = await control(t, srv, browser, [], { web: true });
+  // Advertising session support cannot turn a desktop grant into a web grant.
+  const webEp = await control(t, srv, browser, [], { web: true, sessionManage: 1 });
   webEp.send({ type: "open", wire: 2, id: manageWorker.id, token: manageWorker.b, nonce: opaque() });
   assert.equal(await webEp.closed(), 4003);
   assert.equal(await dialWs(t, srv.origin, { id: manageWorker.id, token: manageWorker.b, nonce: opaque() }).closed(), 4003);
