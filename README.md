@@ -35,6 +35,12 @@ For multiple computers, use an HTTPS reverse proxy. Preserve the external Host, 
 
 The public service at `https://ai.nos.re` links to its terms and privacy notice on the sign-in and pairing pages. By creating an account, users confirm they are at least 18 and accept the terms. Other installations provide their own service information. Connect serves its licenses and a link to the matching sources at `/NOTICES.txt`.
 
+## Host links
+
+`POST /v1/status` advertises `peer: 1`. A manager can grant `service: "peer"` between two distinct, approved operators of the same account that both offer `host`. The usual route names the caller as `device` and the receiver as `host`. The reverse direction needs its own grant. Existing host registrations stay valid.
+
+Both operators include `peer: 1` alongside `services: ["host", …]` in their native `/v2/control` hello. A caller opening a peer route to an online host without that capability receives `upgrade_required`. Web and legacy transports cannot use these routes. The host checks the encrypted grant and the local owner before serving a link.
+
 ## Questions between Tet homes
 
 Each owner uses Fleet on a trusted device to approve the other home’s full public ID. `POST /v1/person` stores one consent from the manager that verified the local Tet operator. An account can keep up to its device limit in consents, all for its one home. A single consent stays private to its account. Only reciprocal consents between different accounts expose the peer’s public key to the homes. A restricted installation does not accept these grants.

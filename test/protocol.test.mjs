@@ -1724,6 +1724,61 @@ test("storage service supports storage-only and 4-service operators, hints and 1
   assert.deepEqual((await storageEp.event("lease")).channels, [homeCh]);
 });
 
+// Catches a peer grant escaping its two approved operators or surviving the loss of either endpoint.
+test("peer grants require native work hosts and retire in both directions", { timeout: 15000 }, async t => {
+  const srv = await start(t);
+  const jwt = srv.token();
+  const { owner, operator: a, host } = await enrolled(srv, jwt);
+  const foreign = await enrolled(srv, srv.token({ sub: "second", sid: "elsewhere" }));
+  const approve = async services => {
+    const op = await linkDevice(srv, jwt, { operator: true, services });
+    assert.equal((await post(srv, "approve", owner.token, { id: op.id, trustOperator: true })).status, 204);
+    return op;
+  };
+  const grant = async route => (await post(srv, "grant", owner.token, route.grant)).status;
+  const session = await linkDevice(srv, jwt);
+  assert.equal((await post(srv, "approve", owner.token, {
+    id: session.id, session: true, routes: [makeGrant(a.id, session.id, "host").grant],
+  })).status, 204);
+  for (const other of [owner, session, foreign.operator, await approve(["tet"])]) {
+    assert.equal(await grant(makeGrant(a.id, other.id, "peer")), 403);
+    assert.equal(await grant(makeGrant(other.id, a.id, "peer")), 403);
+  }
+  const aEp = await control(t, srv, a, ["host"], { peer: 1 });
+  const ownerEp = await control(t, srv, owner);
+  const ordinary = await openChannel(ownerEp, aEp, host);
+  for (const action of ["block", "remove"]) {
+    const b = await approve(["host", "tools"]);
+    const ab = makeGrant(b.id, a.id, "peer"), ba = makeGrant(a.id, b.id, "peer");
+    assert.equal(await grant(ab), 204);
+    assert.equal(await grant(ba), 204);
+    assert.equal(await grant(makeGrant(b.id, a.id, "peer")), 409);
+    assert.equal((await post(srv, "status", a.token)).json.peer, 1);
+    const open = () => aEp.send({ type: "open", id: ab.id, token: ab.b, nonce: opaque(), wire: 2 });
+    const web = await control(t, srv, b, ["host"], { peer: 1, web: true });
+    web.send({ type: "open", id: ba.id, token: ba.b, nonce: opaque(), wire: 2 });
+    assert.equal(await web.closed(), 4003);
+    assert.equal(await dialWs(t, srv.origin, { id: ab.id, token: ab.b, nonce: opaque() }).closed(), 4003);
+    await control(t, srv, b, ["host"]);
+    open();
+    assert.equal((await aEp.event("refused")).reason, "upgrade_required");
+    const bEp = await control(t, srv, b, ["host"], { peer: 1 });
+    const channels = new Set([await openChannel(aEp, bEp, ab), await openChannel(bEp, aEp, ba)]);
+    assert.equal((await post(srv, action, action === "block" ? jwt : owner.token, { id: b.id })).status, 204);
+    for (let i = 0; i < 2; i++) {
+      const closed = await aEp.event("closed");
+      assert.equal(closed.code, 4003);
+      assert.ok(channels.delete(closed.channel));
+    }
+    open();
+    assert.equal((await aEp.event("refused")).reason, "revoked");
+    assert.equal(await grant(makeGrant(a.id, b.id, "peer")), 403);
+    assert.equal(await grant(makeGrant(b.id, a.id, "peer")), 403);
+    aEp.send({ type: "lease", channels: [ordinary], challenge: "still-open" });
+    assert.deepEqual((await aEp.event("lease")).channels, [ordinary]);
+  }
+});
+
 // Catches regressions in v2 `manage` channel routing over existing host/tet operators, independent revocation, and rejection on web sockets and legacy relay.
 test("manage service opens over host/tet control sockets, revokes independently, and rejects web and legacy", { timeout: 15000 }, async t => {
   const srv = await start(t);
