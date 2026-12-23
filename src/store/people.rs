@@ -138,6 +138,7 @@ impl Store {
             _ => return Ok(None),
         };
         Ok(Some(Grant {
+            session_manage: false,
             account,
             host,
             device,

@@ -97,6 +97,7 @@ pub struct Endpoint {
     // Keep the original hello even when this credential cannot run parallel tabs.
     requested_web: bool,
     peer: bool,
+    session_manage: bool,
     // One of several tabs of a remembered web recipient. Tabs never replace
     // each other and may hold their own channels on the same grant.
     web: bool,
@@ -122,6 +123,7 @@ impl Endpoint {
 }
 
 pub struct Grant {
+    pub session_manage: bool,
     pub account: String,
     pub host: String,
     pub device: String,
@@ -182,18 +184,19 @@ impl State {
             .store
             .authorize(id, Some(&hash), with_tet)?
             .ok_or(Error(403))?;
-        let (account, host, device, service, expires) = self
+        let (account, host, device, service, expires, session_manage) = self
             .store
             .db
             .prepare_cached(
-                "SELECT h.account,r.host,r.device,r.service,coalesce(d.temporaryUntil,r.temporaryUntil)
+                "SELECT h.account,r.host,r.device,r.service,coalesce(d.temporaryUntil,r.temporaryUntil),r.sessionManage
              FROM routes r JOIN devices h ON h.id=r.host JOIN devices d ON d.id=r.device WHERE r.id=?",
             )?
             .query_row([id], |r| {
                 let expires: Option<i64> = r.get(4)?;
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, expires))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, expires, r.get(5)?))
             })?;
         Ok(Grant {
+            session_manage,
             account,
             host,
             device,
@@ -345,6 +348,7 @@ impl State {
                 watched: Vec::new(),
                 requested_web,
                 peer: first["peer"] == 1,
+                session_manage: first["sessionManage"] == 1,
                 web,
             },
         );
@@ -643,7 +647,9 @@ impl Room {
                 && client.device == g.device
                 && (g.service != "peer" || (client.peer && client.serves(&g.device, "peer")))
                 && (g.service != "browser" || !client.requested_web)
-                && (g.service != "manage" || !client.web),
+                && (g.service != "manage"
+                    || !client.requested_web
+                    || (client.web && g.session_manage)),
             403,
         )?;
         let refuse = |reason: &str| {
@@ -690,7 +696,9 @@ impl Room {
                 "offline"
             });
         };
-        if g.service == "peer" && !operator.peer {
+        if (g.service == "peer" && !operator.peer)
+            || (g.session_manage && (!client.session_manage || !operator.session_manage))
+        {
             return refuse("upgrade_required");
         }
         if self.legacy.contains_key(route) {

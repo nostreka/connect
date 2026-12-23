@@ -479,6 +479,13 @@ impl Store {
         )? {
             db.execute_batch("ALTER TABLE routes ADD COLUMN temporaryUntil INTEGER")?;
         }
+        // A withdrawal outlives its recipient. Keep the envelope version on
+        // the route so an older operator never sees a session management row.
+        if !db.column_exists(None, "routes", "sessionManage")? {
+            db.execute_batch(
+                "ALTER TABLE routes ADD COLUMN sessionManage INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
         for table in ["vaults", "routes"] {
             if !db.column_exists(None, table, "browserGeneration")? {
                 db.execute_batch(&format!(
@@ -599,9 +606,12 @@ impl Store {
     // General grants and enrollment always exclude temporary recipients.
     fn find(&self, id: &str) -> Result<Option<DeviceRow>> {
         let mut stmt = self.db.prepare_cached(&format!(
-            "SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1 AND blocked=0 AND temporaryUntil IS NULL"
+            "SELECT {DEVICE_COLUMNS} FROM devices WHERE id = ?1 AND blocked=0 AND temporaryUntil IS NULL
+             AND (sessionLastUsed IS NULL OR sessionLastUsed>?2)"
         ))?;
-        Ok(stmt.query_row([id], DeviceRow::from_row).optional()?)
+        Ok(stmt
+            .query_row(params![id, session_cutoff(now())], DeviceRow::from_row)
+            .optional()?)
     }
 
     fn state(&self, account: &str) -> Result<Option<(i64, i64)>> {
@@ -1068,7 +1078,7 @@ impl Store {
     ) -> Result<Value> {
         let ctx = DeviceCtx::from_value(d)?;
         match action {
-            "status" => return self.status(&ctx, body["overview"] == true, now_ms),
+            "status" => return self.status(&ctx, body, now_ms),
             "cancel" => {
                 ensure(ctx.is_pending(), 409)?;
                 self.db
@@ -1208,15 +1218,21 @@ impl Store {
         }
     }
 
-    fn routes(&self, ctx: &DeviceCtx<'_>, account: &str, overview: bool) -> Result<Vec<Value>> {
+    fn routes(
+        &self,
+        ctx: &DeviceCtx<'_>,
+        account: &str,
+        overview: bool,
+        session_manage: bool,
+    ) -> Result<Vec<Value>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT r.id, r.host, r.device, r.service, r.issuer, r.pending, s.publicKey AS sender, \
                CASE WHEN r.host=?1 THEN r.hostBox WHEN r.device=?1 THEN r.deviceBox END AS box, \
-               r.browserGeneration, r.hostBox, r.deviceBox \
+               r.browserGeneration, r.hostBox, r.deviceBox, r.sessionManage \
              FROM routes r JOIN devices h ON h.id=r.host LEFT JOIN devices s ON r.issuer=s.id \
-             WHERE h.account=?2 AND (?3 OR r.host=?1 OR r.device=?1)",
+             WHERE h.account=?2 AND (?3 OR r.host=?1 OR r.device=?1) AND (?4 OR r.sessionManage=0)",
         )?;
-        let rows = stmt.query_map(params![ctx.id, account, i64::from(overview)], |row| {
+        let rows = stmt.query_map(params![ctx.id, account, overview, session_manage], |row| {
             let mut route = json!({
                 "id": row.get::<_, String>(0)?,
                 "host": row.get::<_, String>(1)?,
@@ -1227,6 +1243,9 @@ impl Store {
                 "sender": row.get::<_, Option<String>>(6)?,
                 "box": row.get::<_, Option<String>>(7)?,
             });
+            if row.get::<_, bool>(11)? {
+                route["sessionManage"] = json!(1);
+            }
             if route["service"] == "browser" {
                 route["generation"] = json!(row.get::<_, i64>(8)?);
                 if ctx.manager && route["pending"] == false {
@@ -1244,7 +1263,7 @@ impl Store {
         Ok(out)
     }
 
-    fn status(&self, ctx: &DeviceCtx<'_>, overview: bool, now_ms: i64) -> Result<Value> {
+    fn status(&self, ctx: &DeviceCtx<'_>, body: &Value, now_ms: i64) -> Result<Value> {
         let Some(account) = ctx.account else {
             return Ok(json!({ "status": "sign-in" }));
         };
@@ -1256,8 +1275,8 @@ impl Store {
         // An installed computer can look at the whole account. It still gets only
         // its own sealed grants and cannot change anyone's access.
         let installed = !ctx.operator && self.find(ctx.id)?.is_some_and(|d| !d.session);
-        let overview = ctx.manager || (overview && installed);
-        let routes = self.routes(ctx, account, overview)?;
+        let overview = ctx.manager || (body["overview"] == true && installed);
+        let routes = self.routes(ctx, account, overview, body["sessionManage"] == 1)?;
         let mut devices = Vec::new();
         let mut sync_available = false;
         let roster = self.roster(account, now_ms)?;
@@ -1441,6 +1460,8 @@ impl Store {
             .ok_or(Error(400))?;
         let guidance = service == "guidance";
         let manage = service == "manage";
+        let session_manage = ro.contains_key("sessionManage");
+        ensure(!session_manage || (manage && r["sessionManage"] == 1), 400)?;
         let peer = service == "peer";
         ensure((service == "browser") == browser_generation.is_some(), 403)?;
         if browser_generation.is_some() {
@@ -1525,13 +1546,18 @@ impl Store {
             }
         } else if manage {
             ensure(
-                client.operator == 0
-                    && !client.session
-                    && (client.id == ctx.id
-                        || client.manager != 0
-                        || client.approved_by.as_deref() == Some(ctx.id)),
+                client.operator == 0 && client.session == session_manage,
                 403,
             )?;
+            let approved = client.approved_by.as_deref() == Some(ctx.id);
+            if session_manage {
+                ensure(
+                    approved && client.manager == 0 && client.key_box.is_none(),
+                    403,
+                )?;
+            } else {
+                ensure(client.id == ctx.id || client.manager != 0 || approved, 403)?;
+            }
         } else if service == "browser" {
             ensure(!client.session, 403)?;
             if client.operator != 0 {
@@ -1591,8 +1617,8 @@ impl Store {
         let changes = self
             .db
             .prepare_cached(
-                "INSERT OR IGNORE INTO routes(id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox,temporaryUntil,browserGeneration)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                "INSERT OR IGNORE INTO routes(id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox,temporaryUntil,browserGeneration,sessionManage)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                  ON CONFLICT(id) DO UPDATE SET hostBox=?8, deviceBox=?9, browserGeneration=?11
                  WHERE service='browser' AND service=?4 AND host=?2 AND device=?3 AND issuer=?5
                    AND hostAuth=?6 AND deviceAuth=?7 AND pending=0 AND browserGeneration<?11",
@@ -1609,6 +1635,7 @@ impl Store {
                 device_box,
                 ro.contains_key("tetRouteId").then(|| now() + TEMPORARY_TTL_MS),
                 browser_generation.unwrap_or(0),
+                session_manage,
             ])?;
         ensure(changes > 0, 409)?;
         Ok(())
@@ -1649,9 +1676,10 @@ impl Store {
                     && !trust_operator
                     && !has_key
                     && (!temporary || (!session && !routes.is_empty()))
-                    && routes
-                        .iter()
-                        .all(|r| matches!(r["service"].as_str(), Some("tet" | "host" | "storage"))),
+                    && routes.iter().all(|r| {
+                        matches!(r["service"].as_str(), Some("tet" | "host" | "storage"))
+                            || (session && r["service"] == "manage" && r["sessionManage"] == 1)
+                    }),
                 403,
             )?;
         }
