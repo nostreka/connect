@@ -139,6 +139,7 @@ impl Store {
         };
         Ok(Some(Grant {
             session_manage: false,
+            browser_session: false,
             account,
             host,
             device,

@@ -480,11 +480,14 @@ impl Store {
             db.execute_batch("ALTER TABLE routes ADD COLUMN temporaryUntil INTEGER")?;
         }
         // A withdrawal outlives its recipient. Keep the envelope version on
-        // the route so an older operator never sees a session management row.
-        if !db.column_exists(None, "routes", "sessionManage")? {
-            db.execute_batch(
-                "ALTER TABLE routes ADD COLUMN sessionManage INTEGER NOT NULL DEFAULT 0",
-            )?;
+        // the route so an older peer never sees a row it cannot parse. One
+        // unknown Browser row makes it reject its whole directory.
+        for column in ["sessionManage", "browserSession"] {
+            if !db.column_exists(None, "routes", column)? {
+                db.execute_batch(&format!(
+                    "ALTER TABLE routes ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                ))?;
+            }
         }
         for table in ["vaults", "routes"] {
             if !db.column_exists(None, table, "browserGeneration")? {
@@ -1224,15 +1227,18 @@ impl Store {
         account: &str,
         overview: bool,
         session_manage: bool,
+        browser_sessions: bool,
     ) -> Result<Vec<Value>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT r.id, r.host, r.device, r.service, r.issuer, r.pending, s.publicKey AS sender, \
                CASE WHEN r.host=?1 THEN r.hostBox WHEN r.device=?1 THEN r.deviceBox END AS box, \
                r.browserGeneration, r.hostBox, r.deviceBox, r.sessionManage \
              FROM routes r JOIN devices h ON h.id=r.host LEFT JOIN devices s ON r.issuer=s.id \
-             WHERE h.account=?2 AND (?3 OR r.host=?1 OR r.device=?1) AND (?4 OR r.sessionManage=0)",
+             WHERE h.account=?2 AND (?3 OR r.host=?1 OR r.device=?1) AND (?4 OR r.sessionManage=0) \
+               AND (?5 OR r.browserSession=0)",
         )?;
-        let rows = stmt.query_map(params![ctx.id, account, overview, session_manage], |row| {
+        let args = params![ctx.id, account, overview, session_manage, browser_sessions];
+        let rows = stmt.query_map(args, |row| {
             let mut route = json!({
                 "id": row.get::<_, String>(0)?,
                 "host": row.get::<_, String>(1)?,
@@ -1276,7 +1282,13 @@ impl Store {
         // its own sealed grants and cannot change anyone's access.
         let installed = !ctx.operator && self.find(ctx.id)?.is_some_and(|d| !d.session);
         let overview = ctx.manager || (body["overview"] == true && installed);
-        let routes = self.routes(ctx, account, overview, body["sessionManage"] == 1)?;
+        let routes = self.routes(
+            ctx,
+            account,
+            overview,
+            body["sessionManage"] == 1,
+            body["browserSessions"] == 1,
+        )?;
         let mut devices = Vec::new();
         let mut sync_available = false;
         let roster = self.roster(account, now_ms)?;
@@ -1559,8 +1571,15 @@ impl Store {
                 ensure(client.id == ctx.id || client.manager != 0 || approved, 403)?;
             }
         } else if service == "browser" {
-            ensure(!client.session, 403)?;
-            if client.operator != 0 {
+            if client.session {
+                ensure(
+                    client.operator == 0
+                        && client.manager == 0
+                        && client.key_box.is_none()
+                        && client.approved_by.as_deref() == Some(ctx.id),
+                    403,
+                )?;
+            } else if client.operator != 0 {
                 let offers: Vec<String> = serde_json::from_str(&client.services)?;
                 ensure(
                     client.approved_by.as_deref() == Some(ctx.id)
@@ -1617,8 +1636,8 @@ impl Store {
         let changes = self
             .db
             .prepare_cached(
-                "INSERT OR IGNORE INTO routes(id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox,temporaryUntil,browserGeneration,sessionManage)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                "INSERT OR IGNORE INTO routes(id,host,device,service,issuer,hostAuth,deviceAuth,hostBox,deviceBox,temporaryUntil,browserGeneration,sessionManage,browserSession)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
                  ON CONFLICT(id) DO UPDATE SET hostBox=?8, deviceBox=?9, browserGeneration=?11
                  WHERE service='browser' AND service=?4 AND host=?2 AND device=?3 AND issuer=?5
                    AND hostAuth=?6 AND deviceAuth=?7 AND pending=0 AND browserGeneration<?11",
@@ -1636,6 +1655,7 @@ impl Store {
                 ro.contains_key("tetRouteId").then(|| now() + TEMPORARY_TTL_MS),
                 browser_generation.unwrap_or(0),
                 session_manage,
+                service == "browser" && client.session,
             ])?;
         ensure(changes > 0, 409)?;
         Ok(())

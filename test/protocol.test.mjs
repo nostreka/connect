@@ -71,6 +71,7 @@ function makeAiDir(t) {
     ["client/view/integration.js", "export {};"],
     ["client/view/view.css", "body{color:inherit}"],
     ["client/view/preview.html", "<!doctype html><p>preview</p>"],
+    ["client/view/gecko.html", "<!doctype html><p>viewer</p>"],
     ["client/view/tet-small.svg", "<svg/>"],
     ["client/view/inter-latin-wght-normal-6JQDYOT4.woff2", "wOF2-fake-font-data"],
     ["client/view/chunk-2MSIMQOV.js", "export const shared = true;"],
@@ -256,6 +257,11 @@ test("management and the static API 5 client cannot resume old Web sessions", as
   const preview = await fetch(srv.origin + "/app/preview.html");
   assert.match(preview.headers.get("content-security-policy"), /^sandbox allow-scripts;.*script-src 'unsafe-inline' blob:;.*frame-ancestors 'self'/);
   assert.doesNotMatch(preview.headers.get("content-security-policy"), /allow-same-origin/);
+  // Without its own policy the viewer inherits the one of the page and cannot run.
+  assert.ok(csp.includes(srv.origin + "/app/gecko.html"));
+  assert.match((await fetch(srv.origin + "/app/gecko.html")).headers.get("content-security-policy"),
+    /^sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline';.*frame-ancestors 'self'$/);
+  assert.equal((await fetch(srv.origin + "/app/browser.js")).status, 404);
   const font = await fetch(srv.origin + "/app/inter-latin-wght-normal-6JQDYOT4.woff2");
   assert.equal(font.headers.get("cache-control"), "public, max-age=31536000, immutable");
   // Split esbuild JS chunks (e.g. CodeMirror 6) are served immutably while desktop-only client/view/file.js stays hidden.
@@ -1574,7 +1580,7 @@ test("Browser grants and vault writes share a generation and ciphertext precondi
   const other = await enrolled(srv, srv.token({ sub: "second" }));
   assert.equal((await approve({ id: manager.id, manager: true })).status, 204);
   assert.equal((await post(srv, "approve", manager.token, { id: sibling.id, trustOperator: true })).status, 204);
-  assert.equal((await approve({ id: web.id, session: true })).status, 204);
+  assert.equal((await post(srv, "approve", manager.token, { id: web.id, session: true })).status, 204);
   assert.equal((await approve({ id: native.id, routes: [makeGrant(operator.id, native.id, "host").grant] })).status, 204);
   assert.equal((await approve({ id: tab.id, temporary: true,
     routes: [makeGrant(operator.id, tab.id, "host").grant] })).status, 204);
@@ -1612,6 +1618,84 @@ test("Browser grants and vault writes share a generation and ciphertext precondi
   assert.equal(snapshot.browser.generation, 2);
   assert.equal(snapshot.routes.find(r => r.id === viewer.id).box, viewer.deviceBox);
   assert.equal((await post(after, "vault", owner.token, { previous: digest(write.box), box })).status, 409);
+});
+
+// One Browser row that an older peer cannot parse costs it every route, and an
+// older manager would withdraw it. Also catches a web socket on another device's
+// route, tabs replacing each other and a withdrawal that spares the session.
+test("Browser routes for sessions stay hidden from older peers and end with the session", { timeout: 20000 }, async t => {
+  const srv = await start(t);
+  const jwt = srv.token();
+  const { owner, operator } = await enrolled(srv, jwt);
+  const capable = { browserSessions: 1 };
+  const box = opaque(128);
+  const browser = await linkDevice(srv, jwt, { operator: true, services: ["browser"] });
+  const phone = await linkDevice(srv, jwt), web = await linkDevice(srv, jwt);
+  assert.equal((await post(srv, "vault", owner.token, { box })).status, 204);
+  assert.equal((await post(srv, "approve", owner.token, { id: browser.id, trustOperator: true })).status, 204);
+  const host = makeGrant(operator.id, web.id, "host");
+  assert.equal((await post(srv, "approve", owner.token, { id: web.id, session: true, routes: [host.grant] })).status, 204);
+  assert.equal((await post(srv, "approve", owner.token, { id: phone.id, session: true })).status, 204);
+  const commit = (generation, grants, withdraw = [], token = owner.token) =>
+    post(srv, "browser", token, { generation, previous: digest(box), grants, withdraw });
+  const [own, tab, app] = [owner, web, phone].map(d => makeGrant(browser.id, d.id, "browser"));
+  for (const device of [web, browser, operator]) {
+    assert.equal((await commit(0, [tab.grant], [], device.token)).status, 403);
+  }
+  assert.deepEqual((await commit(0, [own.grant, tab.grant, app.grant])).json, { generation: 1 });
+
+  const rows = async (device, options) => (await post(srv, "status", device.token, options)).json.routes
+    .filter(r => r.service === "browser").map(r => r.id).sort();
+  const seen = (...routes) => routes.map(r => r.id).sort();
+  assert.equal((await post(srv, "status", web.token)).json.browserSessions, 1);
+  for (const [device, before, now] of [[owner, [own], [own, tab, app]], [browser, [own], [own, tab, app]],
+    [web, [], [tab]], [phone, [], [app]]]) {
+    assert.deepEqual(await rows(device), seen(...before));
+    assert.deepEqual(await rows(device, { sessionManage: 1 }), seen(...before));
+    assert.deepEqual(await rows(device, capable), seen(...now));
+  }
+
+  const open = (socket, route) => socket.send({ type: "open", id: route.id, token: route.b, nonce: opaque(), wire: 2 });
+  const old = await control(t, srv, web, [], { web: true });
+  await control(t, srv, browser, ["browser"], capable);
+  open(old, tab);
+  assert.equal((await old.event("refused")).reason, "upgrade_required");
+  await control(t, srv, browser, ["browser"]);
+  const tabs = [await control(t, srv, web, [], { web: true, ...capable }), await control(t, srv, web, [], { web: true, ...capable })];
+  open(tabs[0], tab);
+  assert.equal((await tabs[0].event("refused")).reason, "upgrade_required");
+  const op = await control(t, srv, browser, ["browser"], capable);
+  for (const [device, options, route] of [[owner, { web: true }, own], [phone, {}, tab]]) {
+    const socket = await control(t, srv, device, [], { ...options, ...capable });
+    open(socket, route);
+    assert.equal(await socket.closed(), 4003);
+  }
+  assert.equal(await dialWs(t, srv.origin, { id: tab.id, token: tab.b, nonce: opaque() }).closed(), 4003);
+  tabs[0].send({ type: "subscribe", ids: [tab.id] });
+  assert.deepEqual((await op.event("watch")).services, ["browser"]);
+  const phoneEp = await control(t, srv, phone, [], capable);
+  const channels = [await openChannel(tabs[0], op, tab), await openChannel(tabs[1], op, tab)];
+  const kept = await openChannel(phoneEp, op, app);
+  const lease = async () => {
+    op.send({ type: "lease", channels: [...channels, kept], challenge: "check" });
+    return (await op.event("lease")).channels;
+  };
+  assert.deepEqual(await lease(), [...channels, kept]);
+
+  assert.deepEqual((await commit(1, [], [{ host: browser.id, device: web.id }])).json, { generation: 2 });
+  assert.deepEqual((await op.event("watch")).services, []);
+  const closed = [await op.event("closed"), await op.event("closed")];
+  assert.deepEqual(closed.map(c => c.channel).sort(), channels.toSorted());
+  assert.deepEqual(await lease(), [kept]);
+  assert.ok((await post(srv, "status", web.token)).json.routes.some(r => r.id === host.id && !r.pending));
+  assert.equal((await post(srv, "remove", phone.token, { id: phone.id })).status, 204);
+  assert.equal(await phoneEp.closed(), 4003);
+  assert.equal((await op.event("closed")).channel, kept);
+  // A withdrawal outlives its session and stays hidden until Browser confirms it.
+  assert.deepEqual(await rows(browser), seen(own));
+  assert.deepEqual(await rows(browser, capable), seen(own, tab, app));
+  for (const { id } of [tab, app]) assert.equal((await post(srv, "retire", browser.token, { id })).status, 204);
+  assert.equal((await post(srv, "status", owner.token)).json.browser.generation, 3);
 });
 
 // Changing placement must keep live channels, while a withdrawal must stop forwarding even on immediate regrant.

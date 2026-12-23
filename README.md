@@ -214,9 +214,9 @@ A revocation cancels the affected channels. A disconnected operator stops dispat
 
 ### Browser service
 
-`POST /v1/status` advertises `browser: {version: 1, generation: 0}` before the first Browser transaction. The generation belongs to the account. Pair an operator offering only `["browser"]` with `trustOperator: true`. Browser uses v2 control, subscriptions and channels. Web sockets marked `web: true` and the v1 relay cannot use this service.
+`POST /v1/status` advertises `browser: {version: 1, generation: 0}` before the first Browser transaction. The generation belongs to the account. Pair an operator offering only `["browser"]` with `trustOperator: true`. Browser uses v2 control, subscriptions and channels. The v1 relay cannot use this service. A web socket marked `web: true` can use only a [session's own Browser route](#browser-access-for-sessions).
 
-The manager that approved the Browser operator can grant access within its account. An executor must be an operator approved by that manager and offering `host`. An owner must be an installed client, either a manager or a permanent non-operator approved by that manager. Sessions and temporary approvals are ineligible. An older web credential can lack a session marker, so the manager must explicitly attest the installed client by full device ID. Both peers must authenticate the route, peer IDs, generation, scope (`owner` or `executor`) and placement (`open` or `existing-only`) in the sealed envelopes. Connect cannot inspect these choices.
+The manager that approved the Browser operator can grant access within its account. An executor must be an operator approved by that manager and offering `host`. An owner must be an installed client, either a manager or a permanent non-operator approved by that manager. Temporary approvals are ineligible. An older web credential can lack a session marker, so the manager must explicitly attest the installed client by full device ID. Both peers must authenticate the route, peer IDs, generation, scope (`owner` or `executor`) and placement (`open` or `existing-only`) in the sealed envelopes. Connect cannot inspect these choices.
 
 Send a manager-authenticated `POST /v1/browser` of up to 2 MiB with these fields.
 
@@ -226,6 +226,14 @@ Send a manager-authenticated `POST /v1/browser` of up to 2 MiB with these fields
 - `withdraw` is an array of active `{host, device}` pairs. Withdrawal closes channels and clears proofs and boxes. The operator acknowledges each pending ID via `/v1/retire`. A fresh ID and proofs can replace a withdrawn route in the same transaction. The account's device limit squared bounds active and pending Browser routes together.
 
 Send empty arrays for unchanged lists. Success returns `200` with `{generation}` incremented once, even when the ciphertext stays the same. Blocking or removing a device with active Browser access also advances the generation. Generic `approve`, `grant` and `revoke` cannot change Browser routes. After the first transaction, ordinary vault replacements must include the current `generation` alongside `previous` and `box`. These writes preserve the generation. Older clients can still read the vault and use their other services. They cannot pair a new phone or web session with the Fleet passphrase, because that writes the vault. Update those clients before the first Browser transaction. After it, do not go back to a version before 0.2.13: that version may not start while a withdrawn Browser route waits for its operator.
+
+### Browser access for sessions
+
+Check that `POST /v1/status` advertises `browserSessions: 1`. A manager can then name one of its own live web or mobile sessions as the `device` of a grant in `POST /v1/browser`. The route has the same eight fields. Connect checks that the session is live and that this manager approved it. It cannot tell a web session from a phone. The manager seals that kind into both boxes, and Browser and the client must check it.
+
+Connect returns these rows, including pending withdrawals, only to status requests with `browserSessions: 1`. A client that doesn't know them would reject its whole directory, and an older manager would withdraw them. Both endpoints also send `browserSessions: 1` in the v2 control hello, otherwise an open is refused with `upgrade_required`. A remembered web session opens its route from several tabs at once. Browser must require the web flag in the authenticated grant before accepting parallel channels.
+
+After the first such grant, do not go back to a version before 0.2.17. It would return these rows to every client. Withdraw them first.
 
 ## Web and mobile sessions
 

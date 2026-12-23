@@ -98,6 +98,7 @@ pub struct Endpoint {
     requested_web: bool,
     peer: bool,
     session_manage: bool,
+    browser_sessions: bool,
     // One of several tabs of a remembered web recipient. Tabs never replace
     // each other and may hold their own channels on the same grant.
     web: bool,
@@ -124,6 +125,7 @@ impl Endpoint {
 
 pub struct Grant {
     pub session_manage: bool,
+    pub browser_session: bool,
     pub account: String,
     pub host: String,
     pub device: String,
@@ -184,19 +186,20 @@ impl State {
             .store
             .authorize(id, Some(&hash), with_tet)?
             .ok_or(Error(403))?;
-        let (account, host, device, service, expires, session_manage) = self
+        let (account, host, device, service, expires, session_manage, browser_session) = self
             .store
             .db
             .prepare_cached(
-                "SELECT h.account,r.host,r.device,r.service,coalesce(d.temporaryUntil,r.temporaryUntil),r.sessionManage
+                "SELECT h.account,r.host,r.device,r.service,coalesce(d.temporaryUntil,r.temporaryUntil),r.sessionManage,r.browserSession
              FROM routes r JOIN devices h ON h.id=r.host JOIN devices d ON d.id=r.device WHERE r.id=?",
             )?
             .query_row([id], |r| {
                 let expires: Option<i64> = r.get(4)?;
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, expires, r.get(5)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, expires, r.get(5)?, r.get(6)?))
             })?;
         Ok(Grant {
             session_manage,
+            browser_session,
             account,
             host,
             device,
@@ -349,6 +352,7 @@ impl State {
                 requested_web,
                 peer: first["peer"] == 1,
                 session_manage: first["sessionManage"] == 1,
+                browser_sessions: first["browserSessions"] == 1,
                 web,
             },
         );
@@ -425,7 +429,7 @@ impl State {
                         .prepare_cached(
                             "SELECT host,service FROM routes
                             WHERE id=? AND device=? AND pending=0 AND
-                            (service IN ('host','tet','storage') OR (service='browser' AND NOT ?))",
+                            (service IN ('host','tet','storage') OR (service='browser' AND (browserSession=1 OR NOT ?)))",
                         )?
                         .query_row(params![route, ep.device, ep.requested_web], |row| {
                             Ok((row.get(0)?, row.get(1)?))
@@ -646,7 +650,9 @@ impl Room {
             g.side == "device"
                 && client.device == g.device
                 && (g.service != "peer" || (client.peer && client.serves(&g.device, "peer")))
-                && (g.service != "browser" || !client.requested_web)
+                && (g.service != "browser"
+                    || !client.requested_web
+                    || (client.web && g.browser_session))
                 && (g.service != "manage"
                     || !client.requested_web
                     || (client.web && g.session_manage)),
@@ -698,6 +704,7 @@ impl Room {
         };
         if (g.service == "peer" && !operator.peer)
             || (g.session_manage && (!client.session_manage || !operator.session_manage))
+            || (g.browser_session && (!client.browser_sessions || !operator.browser_sessions))
         {
             return refuse("upgrade_required");
         }

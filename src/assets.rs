@@ -216,6 +216,13 @@ impl Assets {
             ] {
                 add("client/view", file)?;
             }
+            // The Browser viewer. Packages from before web sessions could open
+            // Browser tabs do not contain it.
+            for file in ["gecko.html", "browser.js"] {
+                if root.join("client/view").join(file).exists() {
+                    add("client/view", file)?;
+                }
+            }
             for entry in fs::read_dir(root.join("client/view"))? {
                 let name = entry?.file_name();
                 if let Some(file) = name
@@ -284,10 +291,12 @@ impl Assets {
             if path == "/app/preview.html" {
                 // Only the opaque preview sandbox can execute inline scripts.
                 "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; worker-src blob:; frame-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'".to_string()
+            } else if path == "/app/gecko.html" {
+                "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'".to_string()
             } else {
                 let ws = &self.socket;
                 format!(
-                    "default-src 'none'; script-src {origin}/app/; style-src 'self'; font-src 'self'; connect-src 'self' {ws}/v2/control {ws}/v2/relay; img-src 'self' blob: data:; frame-src blob: {origin}/app/preview.html; worker-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+                    "default-src 'none'; script-src {origin}/app/; style-src 'self'; font-src 'self'; connect-src 'self' {ws}/v2/control {ws}/v2/relay; img-src 'self' blob: data:; frame-src blob: {origin}/app/preview.html {origin}/app/gecko.html; worker-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
                 )
             }
         } else {
