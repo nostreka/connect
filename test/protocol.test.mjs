@@ -918,6 +918,19 @@ test("v2 pairs on demand, scopes hints, leases and revocation, and introduces a 
   assert.equal((await op.event("closed")).channel, b);
 });
 
+// Catches a watch notice sent before "ready". Peers drop such a connection, so
+// a watched computer could never come back after a server restart.
+test("a computer that someone watches is greeted before anything else", { timeout: 10000 }, async t => {
+  const srv = await start(t);
+  const { owner, operator, host } = await enrolled(srv);
+  const device = await control(t, srv, owner);
+  device.send({ type: "subscribe", ids: [host.id] });
+  device.send({ type: "ticket" });
+  await device.event("ticket");
+  const op = await control(t, srv, operator, ["host", "tet"]);
+  assert.deepEqual((await op.event("watch")).services, ["host"]);
+});
+
 // Catches a second tab replacing the first, a revoke or block that leaves
 // another tab's channel, relay binding or hint subscription alive, and a
 // manager gaining concurrent sessions from the client's web flag.
