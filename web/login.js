@@ -23,6 +23,8 @@ const blockSlot = "connect-block";
 const blocking = /^#block=([\w-]{43}(?:\.[\w-]{43}){0,31})$/;
 if (location.pathname === "/login" && blocking.test(location.hash)) {
   sessionStorage.setItem(blockSlot, location.hash.match(blocking)[1]);
+} else if (location.pathname !== "/login" || fromApp) {
+  sessionStorage.removeItem(blockSlot);
 }
 
 get("licenses").textContent = t("Licenses and source", "Licencje i kod źródłowy");
@@ -155,7 +157,7 @@ async function signIn() {
     sessionStorage.removeItem(blockSlot);
     get("app").hidden = true;
     get("devices").replaceChildren();
-    get("continue").hidden = true;
+    get("continue").hidden = get("cancel").hidden = true;
     signOut.disabled = true;
     show("Signing out…", "");
     try {
@@ -257,6 +259,7 @@ function blockChosen(session, chosen, devices) {
   const list = get("devices");
   const button = get("continue");
   const back = get("cancel");
+  const signOut = get("sign-out");
   const known = chosen.map(id => devices.find(d => d.id === id));
   const states = new Map();
   back.textContent = t("All devices", "Wszystkie urządzenia");
@@ -275,22 +278,25 @@ function blockChosen(session, chosen, devices) {
   }));
   list.hidden = false;
   const left = new Set(known.filter(d => d && !d.blocked).map(d => d.id));
+  const missing = known.includes(undefined) ? t(" The devices marked below aren’t on this account, so this doesn’t block them.",
+    " Urządzeń oznaczonych poniżej nie ma na tym koncie, więc ta blokada ich nie obejmie.") : "";
   const done = () => show(t("Blocked in Connect", "Zablokowane w Connect"),
     t("Connect now refuses these devices. Hosts still have to confirm. Offline hosts do that when they reconnect. Fleet shows which ones are left.",
-      "Connect odrzuca już te urządzenia. Hosty muszą to jeszcze potwierdzić, a te offline zrobią to po połączeniu. Flota pokaże, na które czekasz."));
-  if (known.includes(undefined)) {
+      "Connect odrzuca już te urządzenia. Hosty muszą to jeszcze potwierdzić, a te offline zrobią to po połączeniu. Flota pokaże, na które czekasz.") + missing);
+  if (!known.some(Boolean)) {
     show(t("Check the account", "Sprawdź konto"),
-      t("Some of these devices aren’t on this account. Sign out and use the account your Fleet belongs to.",
-        "Części tych urządzeń nie ma na tym koncie. Wyloguj się i użyj konta, do którego należy Twoja Flota."));
+      t("These devices aren’t on this account. Sign out and use the account your Fleet belongs to.",
+        "Tych urządzeń nie ma na tym koncie. Wyloguj się i użyj konta, do którego należy Twoja Flota."));
   } else if (!left.size) return done();
-  else show(chosen.length > 1 ? t("Block these devices?", "Zablokować te urządzenia?") : t("Block this device?", "Zablokować to urządzenie?"),
+  else show(left.size > 1 ? t("Block these devices?", "Zablokować te urządzenia?") : t("Block this device?", "Zablokować to urządzenie?"),
     t("Compare the IDs with the ones in Fleet. You can’t undo a block. Blocking your last manager can lock you out.",
-      "Porównaj identyfikatory z tymi we Flocie. Blokady nie można cofnąć. Zablokowanie ostatniego urządzenia zarządzającego może odciąć Ci dostęp do zarządzania."));
+      "Porównaj identyfikatory z tymi we Flocie. Blokady nie można cofnąć. Zablokowanie ostatniego urządzenia zarządzającego może odciąć Ci dostęp do zarządzania.") + missing);
   if (!left.size) return;
   button.textContent = t("Block", "Zablokuj");
   button.hidden = false;
   button.onclick = async () => {
-    button.disabled = true;
+    button.disabled = signOut.disabled = true;
+    back.hidden = true;
     for (const id of left) {
       try {
         const response = await post(session, "block", { id });
@@ -302,7 +308,8 @@ function blockChosen(session, chosen, devices) {
         states.get(id).textContent = t("Not confirmed", "Brak potwierdzenia");
       }
     }
-    button.disabled = false;
+    button.disabled = signOut.disabled = false;
+    back.hidden = false;
     if (left.size) {
       show(t("Couldn’t confirm every block", "Nie wszystkie blokady potwierdzono"),
         t("Check your connection and try again.", "Sprawdź połączenie i spróbuj ponownie."));
@@ -325,7 +332,7 @@ async function listDevices(session) {
   if (current && !devices.some(d => d.id === current && !d.blocked)) lockTabs(true);
   const chosen = sessionStorage.getItem(blockSlot)?.split(".");
   sessionStorage.removeItem(blockSlot);
-  if (chosen) return blockChosen(session, chosen, devices);
+  if (chosen) return blockChosen(session, [...new Set(chosen)], devices);
   show(devices.length ? "Your devices" : "No devices yet",
     "Open Nostreka to unlock conversations. Keep your passphrase private.");
   list.replaceChildren();
