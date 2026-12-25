@@ -831,6 +831,21 @@ test("a lost recipient takes its channels back unless access ended meanwhile", {
   assert.equal((await post(srv, "remove", owner.token, { id: operator.id })).status, 204);
 });
 
+// Failing to prepare the relay ticket used to leave the endpoint without a socket and lose its channels.
+test("a used-up ticket limit does not cost a returning recipient its channels", { timeout: 20000 }, async t => {
+  const srv = await start(t);
+  const { owner, operator, host } = await enrolled(srv);
+  const op = await control(t, srv, operator, ["host"], { resumes: 1 });
+  const device = await control(t, srv, owner, [], { resumes: 1 });
+  const channel = await openChannel(device, op, host);
+  while ((await post(srv, "/v2/attach", owner.token)).status === 200);
+  device.ws.close(4001);
+  await device.closed();
+  const back = dialWs(t, srv.origin, { wire: 2, resume: device.hello.resume, relay: 1 }, "/v2/control");
+  const { channels, relayTicket } = await back.event("ready");
+  assert.deepEqual([channels, relayTicket], [[channel], undefined]);
+});
+
 // Revoking one guidance scope must leave the contact and other Spaces on that home usable.
 test("guidance has independent encrypted grants on the Tet endpoint", async t => {
   const srv = await start(t);

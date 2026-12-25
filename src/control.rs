@@ -390,7 +390,7 @@ impl State {
             ready["resume"] = json!(format!("{account}.{secret}"));
             ready["resumeMs"] = json!(AWAY_MS);
         }
-        self.offer_relay(first, &account, id, &mut ready)?;
+        self.offer_relay(first, &account, id, &mut ready);
         out.event(ready);
         Ok(Session::Control {
             account,
@@ -417,26 +417,20 @@ impl State {
         })
     }
 
-    // Spares a round trip: the peer already said it will want the relay.
-    fn offer_relay(
-        &mut self,
-        first: &Value,
-        account: &str,
-        id: u64,
-        ready: &mut Value,
-    ) -> Result<()> {
+    // Spares a round trip: the peer already said it will want the relay. Without
+    // a ticket it asks again, so a used-up limit must not fail the connection.
+    fn offer_relay(&mut self, first: &Value, account: &str, id: u64, ready: &mut Value) {
         if first["relay"] != 1 {
-            return Ok(());
+            return;
         }
         let room = &self.rooms[account];
-        let ticket = self.tickets.issue(
-            account,
-            &room.clients[&id].device,
-            Kind::Relay(id),
-            room.tier.tickets,
-        )?;
-        ready["relayTicket"] = json!(ticket);
-        Ok(())
+        let device = &room.clients[&id].device;
+        if let Ok(ticket) = self
+            .tickets
+            .issue(account, device, Kind::Relay(id), room.tier.tickets)
+        {
+            ready["relayTicket"] = json!(ticket);
+        }
     }
 
     fn away(&self, first: &Value) -> Result<(String, u64)> {
@@ -457,6 +451,14 @@ impl State {
     // its channels continue exactly as they are. Unknown secrets start over.
     fn resume(&mut self, first: &Value, out: Outbox) -> Result<Session> {
         let (account, id) = self.away(first)?;
+        // Nothing may fail once the endpoint has moved, or no socket would own it.
+        let device = &self.rooms[&account].clients[&id].device;
+        let operator =
+            self.store
+                .db
+                .query_row("SELECT operator FROM devices WHERE id=?", [device], |r| {
+                    r.get(0)
+                })?;
         let room = self.rooms.get_mut(&account).unwrap();
         let endpoint = room.clients.get_mut(&id).unwrap();
         // The new relay socket can arrive first. One from before the loss is gone.
@@ -466,32 +468,29 @@ impl State {
         let endpoint = room.clients.get_mut(&id).unwrap();
         endpoint.moved = false;
         std::mem::replace(&mut endpoint.out, out.clone()).close(4000);
-        let device = endpoint.device.clone();
         let channels = room
             .channels
             .iter()
             .filter(|(_, c)| c.device == id)
             .map(|(&key, _)| key)
             .collect::<Vec<_>>();
-        let operator =
-            self.store
-                .db
-                .query_row("SELECT operator FROM devices WHERE id=?", [&device], |r| {
-                    r.get(0)
-                })?;
         let events = self.rooms[&account].directory(operator).subscribe();
         let mut ready = json!({"type":"ready","wire":2,"version":*events.borrow(),"channels":channels,
             "leaseMs":LEASE_MS,"maxFrame":65536,"resumeMs":AWAY_MS});
         let room = &self.rooms[&account];
         let relayed = room.clients[&id].relay.is_some();
         if !relayed {
-            self.offer_relay(first, &account, id, &mut ready)?;
+            self.offer_relay(first, &account, id, &mut ready);
         }
         out.event(ready);
         let room = &self.rooms[&account];
         for key in channels {
             let c = &room.channels[&key];
-            if relayed && c.accepted && room.clients[&c.host].relay.is_some() {
+            if relayed
+                && c.accepted
+                && c.limited_until <= now()
+                && room.clients[&c.host].relay.is_some()
+            {
                 out.event(json!({"type":"relayed","channel":key}));
             }
         }

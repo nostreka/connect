@@ -486,6 +486,7 @@ pub async fn run(
         first = timeout(HELLO, socket.recv()) => {
             Some(match first {
                 Ok(Some(Ok(Message::Text(text)))) => connected(&text, &dir, kind, out.clone()).await,
+                Err(_) => Err(Error(408)),
                 _ => Err(Error(400)),
             })
         }
@@ -496,6 +497,8 @@ pub async fn run(
         Some(Ok(session)) => {
             serve(&mut socket, session, dir, shared, out, inbox, &mut restart).await
         }
+        // A late hello is a slow link, not a refusal.
+        Some(Err(Error(408))) => 4000,
         Some(Err(Error(409))) => 4009,
         Some(Err(Error(429 | 503))) => 4008,
         _ => 4003,
