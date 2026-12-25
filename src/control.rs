@@ -383,15 +383,16 @@ impl State {
         let events = room.directory(operator).subscribe();
         let mut ready = json!({"type":"ready","wire":2,"version":*events.borrow(),"legacy":visible,
             "leaseMs":LEASE_MS,"maxFrame":65536});
-        if hosting {
-            room.update_watches();
-        }
         if resumes && !hosting {
             ready["resume"] = json!(format!("{account}.{secret}"));
             ready["resumeMs"] = json!(AWAY_MS);
         }
         self.offer_relay(first, &account, id, &mut ready);
         out.event(ready);
+        // Peers refuse any message ahead of `ready`.
+        if hosting {
+            self.rooms.get_mut(&account).unwrap().update_watches();
+        }
         Ok(Session::Control {
             account,
             owner: id,

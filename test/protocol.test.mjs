@@ -918,6 +918,17 @@ test("v2 pairs on demand, scopes hints, leases and revocation, and introduces a 
   assert.equal((await op.event("closed")).channel, b);
 });
 
+// Catches a returning operator hearing about waiting devices before its `ready`.
+// Hosts refuse any other first message, so they could never reconnect.
+test("an operator returning to a waiting device hears ready first", { timeout: 15000 }, async t => {
+  const srv = await start(t);
+  const { owner, operator, host } = await enrolled(srv);
+  const device = await control(t, srv, owner);
+  device.send({ type: "subscribe", ids: [host.id] });
+  const op = await control(t, srv, operator, ["host", "tet"]);
+  assert.deepEqual((await op.event("watch")).services, ["host"]);
+});
+
 // Catches a second tab replacing the first, a revoke or block that leaves
 // another tab's channel, relay binding or hint subscription alive, and a
 // manager gaining concurrent sessions from the client's web flag.
