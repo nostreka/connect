@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Sockets exchange bounded ciphertext without a trip through the directory.
-// A binding exists only while both controls and the grant are live.
+// A binding exists only while both endpoints and the grant are live.
 use crate::{
     directory::Directory,
     error::{Error, Result, ensure},
@@ -232,6 +232,8 @@ impl Port {
 pub enum Session {
     Control {
         account: String,
+        // Outlives the socket when the recipient takes its endpoint back.
+        owner: u64,
         events: Option<watch::Receiver<String>>,
     },
     Data {
@@ -249,13 +251,15 @@ pub enum Session {
 impl Session {
     fn unregister(self, id: u64, code: u16, state: &mut crate::directory::State) {
         match self {
-            Self::Control { account, .. } => {
-                if let Some(room) = state.rooms.get_mut(&account) {
+            Self::Control { account, owner, .. } => {
+                if let Some(room) = state.rooms.get_mut(&account)
+                    && room.clients.get(&owner).is_some_and(|ep| ep.out.id == id)
+                {
                     // A goodbye or a refused message gives up the channels, a lost connection does not.
                     if matches!(code, 1000 | 4003) {
-                        room.disconnect(id, 4000);
+                        room.disconnect(owner, 4000);
                     } else {
-                        room.lose(id);
+                        room.lose(owner);
                         state.busy.insert(account);
                     }
                 }
@@ -281,11 +285,12 @@ impl Session {
         out: &Outbox,
     ) -> Result<()> {
         match (self, msg) {
-            (Self::Control { account, .. }, Message::Text(text)) => {
+            (Self::Control { account, owner, .. }, Message::Text(text)) => {
                 let value: Value = serde_json::from_str(&text)?;
                 let key = account.clone();
-                let id = out.id;
-                dir.call(move |state| state.control(&key, id, &value)).await
+                let (id, socket) = (*owner, out.id);
+                dir.call(move |state| state.control(&key, id, socket, &value))
+                    .await
             }
             (Self::Legacy { port, .. }, Message::Binary(b)) => {
                 timeout(STALL, port.forward(dir, shared, 0, b))

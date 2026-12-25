@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Control connection generations own channels. No binding survives either end.
+//! Control endpoints own channels. A recipient that loses its connection keeps
+//! them for a while and takes them back with its secret. Everyone else starts over.
 use crate::legacy::Pair;
 use crate::{
     digest,
@@ -107,6 +108,8 @@ pub struct Endpoint {
     secret: String,
     // Set while the connection is lost: when the endpoint is given up.
     away: Option<i64>,
+    // The next control socket brought its own relay socket along.
+    moved: bool,
     // One of several tabs of a remembered web recipient. Tabs never replace
     // each other and may hold their own channels on the same grant.
     web: bool,
@@ -223,8 +226,19 @@ impl State {
 
     pub fn connect(&mut self, first: &Value, out: Outbox, relay: bool) -> Result<Session> {
         ensure(first["wire"] == 2, 400)?;
-        if !relay && first.get("resume").is_some_and(Value::is_string) {
-            return self.resume(first, out);
+        if first.get("resume").is_some_and(Value::is_string) {
+            if !relay {
+                return self.resume(first, out);
+            }
+            let (account, owner) = self.away(first)?;
+            let endpoint = self
+                .rooms
+                .get_mut(&account)
+                .unwrap()
+                .clients
+                .get_mut(&owner);
+            endpoint.unwrap().moved = true;
+            return self.join_relay(account, owner, out);
         }
         let ticket = self
             .tickets
@@ -281,24 +295,10 @@ impl State {
                 (d["operator"] == 1, web)
             }
             Kind::Relay(owner) => {
-                let room = self.rooms.get_mut(&account).ok_or(Error(410))?;
-                let ep = room.clients.get_mut(&owner).ok_or(Error(410))?;
+                let room = self.rooms.get(&account).ok_or(Error(410))?;
+                let ep = room.clients.get(&owner).ok_or(Error(410))?;
                 ensure(ep.device == device && ep.out.open(), 403)?;
-                let port = Port::new(out, room.budget.clone());
-                if let Some(old) = ep.relay.replace(port.clone()) {
-                    old.out.close(4000);
-                }
-                port.out.event(json!({"type":"ready"}));
-                for (id, c) in &room.channels {
-                    if c.accepted && c.peer(owner).is_ok() {
-                        room.connect_data(*id);
-                    }
-                }
-                return Ok(Session::Data {
-                    account,
-                    owner,
-                    port,
-                });
+                return self.join_relay(account, owner, out);
             }
         };
         // Resolve demand before installing the endpoint. A database error
@@ -373,6 +373,7 @@ impl State {
                 resumes,
                 secret: secret.clone(),
                 away: None,
+                moved: false,
                 web,
             },
         );
@@ -393,7 +394,26 @@ impl State {
         out.event(ready);
         Ok(Session::Control {
             account,
+            owner: id,
             events: Some(events),
+        })
+    }
+
+    fn join_relay(&mut self, account: String, owner: u64, out: Outbox) -> Result<Session> {
+        let room = self.rooms.get_mut(&account).ok_or(Error(410))?;
+        room.leave_relay(owner);
+        let port = Port::new(out, room.budget.clone());
+        room.clients.get_mut(&owner).ok_or(Error(410))?.relay = Some(port.clone());
+        port.out.event(json!({"type":"ready"}));
+        for (id, c) in &room.channels {
+            if c.accepted && c.peer(owner).is_ok() {
+                room.connect_data(*id);
+            }
+        }
+        Ok(Session::Data {
+            account,
+            owner,
+            port,
         })
     }
 
@@ -419,34 +439,40 @@ impl State {
         Ok(())
     }
 
+    fn away(&self, first: &Value) -> Result<(String, u64)> {
+        let (account, secret) = string(first, "resume")?.split_once('.').ok_or(Error(403))?;
+        let (&id, _) = self
+            .rooms
+            .get(account)
+            .and_then(|room| {
+                room.clients.iter().find(|(_, ep)| {
+                    ep.secret == secret && ep.resumes && ep.services.is_empty() && ep.present()
+                })
+            })
+            .ok_or(Error(403))?;
+        Ok((account.to_owned(), id))
+    }
+
     // The directory kept enforcing every grant while the recipient was away, so
     // its channels continue exactly as they are. Unknown secrets start over.
     fn resume(&mut self, first: &Value, out: Outbox) -> Result<Session> {
-        let (account, secret) = string(first, "resume")?.split_once('.').ok_or(Error(403))?;
-        let account = account.to_owned();
-        let room = self.rooms.get_mut(&account).ok_or(Error(403))?;
-        let old = *room
-            .clients
-            .iter()
-            .find(|(_, ep)| ep.secret == secret && ep.resumes && ep.services.is_empty())
-            .filter(|(_, ep)| ep.present())
-            .ok_or(Error(403))?
-            .0;
-        room.leave_relay(old);
-        let id = out.id;
-        let mut endpoint = room.clients.remove(&old).unwrap();
-        endpoint.out.close(4000);
-        endpoint.out = out.clone();
-        endpoint.away = None;
-        let device = endpoint.device.clone();
-        room.clients.insert(id, endpoint);
-        let mut kept = Vec::new();
-        for (key, c) in &mut room.channels {
-            if c.device == old {
-                c.device = id;
-                kept.push(*key);
-            }
+        let (account, id) = self.away(first)?;
+        let room = self.rooms.get_mut(&account).unwrap();
+        let endpoint = room.clients.get_mut(&id).unwrap();
+        // The new relay socket can arrive first. One from before the loss is gone.
+        if endpoint.away.take().is_none() && !endpoint.moved {
+            room.leave_relay(id);
         }
+        let endpoint = room.clients.get_mut(&id).unwrap();
+        endpoint.moved = false;
+        std::mem::replace(&mut endpoint.out, out.clone()).close(4000);
+        let device = endpoint.device.clone();
+        let channels = room
+            .channels
+            .iter()
+            .filter(|(_, c)| c.device == id)
+            .map(|(&key, _)| key)
+            .collect::<Vec<_>>();
         let operator =
             self.store
                 .db
@@ -454,12 +480,24 @@ impl State {
                     r.get(0)
                 })?;
         let events = self.rooms[&account].directory(operator).subscribe();
-        let mut ready = json!({"type":"ready","wire":2,"version":*events.borrow(),"channels":kept,
+        let mut ready = json!({"type":"ready","wire":2,"version":*events.borrow(),"channels":channels,
             "leaseMs":LEASE_MS,"maxFrame":65536,"resumeMs":AWAY_MS});
-        self.offer_relay(first, &account, id, &mut ready)?;
+        let room = &self.rooms[&account];
+        let relayed = room.clients[&id].relay.is_some();
+        if !relayed {
+            self.offer_relay(first, &account, id, &mut ready)?;
+        }
         out.event(ready);
+        let room = &self.rooms[&account];
+        for key in channels {
+            let c = &room.channels[&key];
+            if relayed && c.accepted && room.clients[&c.host].relay.is_some() {
+                out.event(json!({"type":"relayed","channel":key}));
+            }
+        }
         Ok(Session::Control {
             account,
+            owner: id,
             events: Some(events),
         })
     }
@@ -485,7 +523,7 @@ impl State {
                 .is_some_and(|target| target.id == registration))
     }
 
-    pub fn control(&mut self, account: &str, id: u64, v: &Value) -> Result<()> {
+    pub fn control(&mut self, account: &str, id: u64, socket: u64, v: &Value) -> Result<()> {
         let kind = string(v, "type")?;
         if kind == "signal" {
             let room = self.rooms.get_mut(account).ok_or(Error(410))?;
@@ -500,7 +538,7 @@ impl State {
         }
         let room = self.rooms.get(account).ok_or(Error(410))?;
         let ep = room.clients.get(&id).ok_or(Error(410))?;
-        ensure(ep.out.open(), 403)?;
+        ensure(ep.out.open() && ep.out.id == socket, 410)?;
         match kind {
             "ticket" => {
                 let token =
@@ -986,6 +1024,7 @@ impl Room {
         let Some(ep) = self.clients.get_mut(&id) else {
             return;
         };
+        ep.moved = false;
         if !ep.resumes || !ep.services.is_empty() {
             return self.disconnect(id, 4000);
         }

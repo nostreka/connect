@@ -784,11 +784,14 @@ test("a lost recipient takes its channels back unless access ended meanwhile", {
   const data = dialWs(t, srv.origin, { ticket: back.hello.relayTicket, wire: 2 }, "/v2/relay");
   await data.event("ready");
   for (const endpoint of [back, op]) for (let i = 0; i < 2; i++) await endpoint.event("relayed");
-  const packet = randomBytes(256);
-  packet.writeUInt32BE(a);
-  packet[4] = 0;
-  data.ws.send(packet);
-  assert.deepEqual(await to.next(), packet);
+  const forwards = async socket => {
+    const packet = randomBytes(256);
+    packet.writeUInt32BE(a);
+    packet[4] = 0;
+    socket.ws.send(packet);
+    assert.deepEqual(await to.next(), packet);
+  };
+  await forwards(data);
 
   // The recipient can notice first, while the old socket still looks open.
   const moved = await resume(token);
@@ -796,6 +799,18 @@ test("a lost recipient takes its channels back unless access ended meanwhile", {
   for (let i = 0; i < 2; i++) await op.event("unrelayed");
   moved.ws.close(4001);
   await moved.closed();
+
+  // Its next relay socket needs no ticket and can overtake the control socket.
+  const quick = dialWs(t, srv.origin, { wire: 2, resume: token }, "/v2/relay");
+  await quick.event("ready");
+  for (let i = 0; i < 2; i++) await op.event("relayed");
+  const both = await resume(token);
+  assert.equal(both.hello.relayTicket, undefined);
+  for (let i = 0; i < 2; i++) await both.event("relayed");
+  await forwards(quick);
+  both.ws.close(4001);
+  await both.closed();
+  for (let i = 0; i < 2; i++) await op.event("unrelayed");
   assert.equal((await post(srv, "revoke", owner.token, { id: host.id })).status, 204);
   assert.equal((await op.event("closed")).channel, a);
   const last = await resume(token);
