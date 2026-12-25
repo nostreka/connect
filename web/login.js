@@ -17,6 +17,16 @@ const slot = fromApp ? appSlot : manage ? "connect-manager-request" : "connect-r
 const id = fromApp ? sessionStorage.getItem(appSlot) :
   pairing && (location.hash ? location.hash.slice(1) : sessionStorage.getItem(slot));
 
+// An unlocked Fleet names the devices to block by their public IDs. Keep them
+// through Clerk's redirect. The names never leave that Fleet.
+const blockSlot = "connect-block";
+const blocking = /^#block=([\w-]{43}(?:\.[\w-]{43}){0,31})$/;
+if (location.pathname === "/login" && blocking.test(location.hash)) {
+  sessionStorage.setItem(blockSlot, location.hash.match(blocking)[1]);
+} else if (location.pathname !== "/login" || fromApp) {
+  sessionStorage.removeItem(blockSlot);
+}
+
 get("licenses").textContent = t("Licenses and source", "Licencje i kod źródłowy");
 if (service) {
   document.documentElement.lang = lang;
@@ -38,7 +48,7 @@ if (service) {
 sessionStorage.removeItem("connect-session");
 if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 window.addEventListener("hashchange", () => {
-  if (/^#[\w-]{43}$/.test(location.hash)) location.reload();
+  if (/^#[\w-]{43}$/.test(location.hash) || blocking.test(location.hash)) location.reload();
 });
 window.addEventListener("pageshow", event => {
   if (event.persisted) location.reload();
@@ -144,9 +154,10 @@ async function signIn() {
   signOut.onclick = async () => {
     lockTabs(true);
     sessionStorage.removeItem(slot);
+    sessionStorage.removeItem(blockSlot);
     get("app").hidden = true;
     get("devices").replaceChildren();
-    get("continue").hidden = true;
+    get("continue").hidden = get("cancel").hidden = true;
     signOut.disabled = true;
     show("Signing out…", "");
     try {
@@ -242,6 +253,73 @@ async function post(session, action, body) {
   });
 }
 
+// Finish the choice made in Fleet. One request per device, so a lost answer
+// leaves the others blocked and only the rest to try again.
+function blockChosen(session, chosen, devices) {
+  const list = get("devices");
+  const button = get("continue");
+  const back = get("cancel");
+  const signOut = get("sign-out");
+  const known = chosen.map(id => devices.find(d => d.id === id));
+  const states = new Map();
+  back.textContent = t("All devices", "Wszystkie urządzenia");
+  back.hidden = false;
+  list.className = "chosen";
+  list.replaceChildren(...chosen.map((id, i) => {
+    const item = document.createElement("li");
+    const label = document.createElement("strong");
+    const state = document.createElement("span");
+    label.textContent = id;
+    state.textContent = !known[i] ? t("Not on this account", "Nie ma go na tym koncie")
+      : known[i].blocked ? t("Blocked in Connect", "Zablokowane w Connect") : known[i].online ? "Online" : "Offline";
+    states.set(id, state);
+    item.append(label, state);
+    return item;
+  }));
+  list.hidden = false;
+  const left = new Set(known.filter(d => d && !d.blocked).map(d => d.id));
+  const missing = known.includes(undefined) ? t(" The devices marked below aren’t on this account, so this doesn’t block them.",
+    " Urządzeń oznaczonych poniżej nie ma na tym koncie, więc ta blokada ich nie obejmie.") : "";
+  const done = () => show(t("Blocked in Connect", "Zablokowane w Connect"),
+    t("Connect now refuses these devices. Hosts still have to confirm. Offline hosts do that when they reconnect. Fleet shows which ones are left.",
+      "Connect odrzuca już te urządzenia. Hosty muszą to jeszcze potwierdzić, a te offline zrobią to po połączeniu. Flota pokaże, na które czekasz.") + missing);
+  if (!known.some(Boolean)) {
+    show(t("Check the account", "Sprawdź konto"),
+      t("These devices aren’t on this account. Sign out and use the account your Fleet belongs to.",
+        "Tych urządzeń nie ma na tym koncie. Wyloguj się i użyj konta, do którego należy Twoja Flota."));
+  } else if (!left.size) return done();
+  else show(left.size > 1 ? t("Block these devices?", "Zablokować te urządzenia?") : t("Block this device?", "Zablokować to urządzenie?"),
+    t("Compare the IDs with the ones in Fleet. You can’t undo a block. Blocking your last manager can lock you out.",
+      "Porównaj identyfikatory z tymi we Flocie. Blokady nie można cofnąć. Zablokowanie ostatniego urządzenia zarządzającego może odciąć Ci dostęp do zarządzania.") + missing);
+  if (!left.size) return;
+  button.textContent = t("Block", "Zablokuj");
+  button.hidden = false;
+  button.onclick = async () => {
+    button.disabled = signOut.disabled = true;
+    back.hidden = true;
+    for (const id of left) {
+      try {
+        const response = await post(session, "block", { id });
+        if (response.status !== 204) throw new Error();
+        if (id === localStorage.getItem(browserSlot)) lockTabs();
+        left.delete(id);
+        states.get(id).textContent = t("Blocked in Connect", "Zablokowane w Connect");
+      } catch {
+        states.get(id).textContent = t("Not confirmed", "Brak potwierdzenia");
+      }
+    }
+    button.disabled = signOut.disabled = false;
+    back.hidden = false;
+    if (left.size) {
+      show(t("Couldn’t confirm every block", "Nie wszystkie blokady potwierdzono"),
+        t("Check your connection and try again.", "Sprawdź połączenie i spróbuj ponownie."));
+      return;
+    }
+    button.hidden = true;
+    done();
+  };
+}
+
 async function listDevices(session) {
   const list = get("devices");
   const signOut = get("sign-out");
@@ -252,6 +330,9 @@ async function listDevices(session) {
   if (signOut.disabled || window.Clerk.session?.id !== session.id) return;
   const current = localStorage.getItem(browserSlot);
   if (current && !devices.some(d => d.id === current && !d.blocked)) lockTabs(true);
+  const chosen = sessionStorage.getItem(blockSlot)?.split(".");
+  sessionStorage.removeItem(blockSlot);
+  if (chosen) return blockChosen(session, [...new Set(chosen)], devices);
   show(devices.length ? "Your devices" : "No devices yet",
     "Open Nostreka to unlock conversations. Keep your passphrase private.");
   list.replaceChildren();
