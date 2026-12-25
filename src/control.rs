@@ -383,15 +383,16 @@ impl State {
         let events = room.directory(operator).subscribe();
         let mut ready = json!({"type":"ready","wire":2,"version":*events.borrow(),"legacy":visible,
             "leaseMs":LEASE_MS,"maxFrame":65536});
-        if hosting {
-            room.update_watches();
-        }
         if resumes && !hosting {
             ready["resume"] = json!(format!("{account}.{secret}"));
             ready["resumeMs"] = json!(AWAY_MS);
         }
         self.offer_relay(first, &account, id, &mut ready);
+        // Peers drop a connection that starts with anything else.
         out.event(ready);
+        if hosting {
+            self.room(&account)?.update_watches();
+        }
         Ok(Session::Control {
             account,
             owner: id,
