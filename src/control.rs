@@ -24,6 +24,8 @@ use std::{
 };
 
 const LEASE_MS: i64 = 15_000;
+// How long a peer that lost its connection keeps its channels.
+const AWAY_MS: i64 = 180_000;
 
 enum Kind {
     Device(String),
@@ -53,7 +55,7 @@ impl Tickets {
         *count += 1;
         let token = random();
         let hash = digest(&token);
-        let expires = now() + 15_000;
+        let expires = now() + 30_000;
         self.items.insert(
             hash.clone(),
             Ticket {
@@ -99,12 +101,22 @@ pub struct Endpoint {
     peer: bool,
     session_manage: bool,
     browser_sessions: bool,
+    // Both ends of a channel must know how to wait out a lost connection.
+    resumes: bool,
+    // Lets the next socket of the same recipient take over this endpoint.
+    secret: String,
+    // Set while the connection is lost: when the endpoint is given up.
+    away: Option<i64>,
     // One of several tabs of a remembered web recipient. Tabs never replace
     // each other and may hold their own channels on the same grant.
     web: bool,
 }
 
 impl Endpoint {
+    fn present(&self) -> bool {
+        self.out.open() || self.away.is_some_and(|until| until > now())
+    }
+
     pub fn serves(&self, device: &str, service: &str) -> bool {
         if self.device != device || !self.out.open() {
             return false;
@@ -211,6 +223,9 @@ impl State {
 
     pub fn connect(&mut self, first: &Value, out: Outbox, relay: bool) -> Result<Session> {
         ensure(first["wire"] == 2, 400)?;
+        if !relay && first.get("resume").is_some_and(Value::is_string) {
+            return self.resume(first, out);
+        }
         let ticket = self
             .tickets
             .take(&digest(string(first, "ticket")?))
@@ -340,6 +355,8 @@ impl State {
             429,
         )?;
         let id = out.id;
+        let secret = random();
+        let resumes = first["resumes"] == 1;
         room.clients.insert(
             id,
             Endpoint {
@@ -353,6 +370,9 @@ impl State {
                 peer: first["peer"] == 1,
                 session_manage: first["sessionManage"] == 1,
                 browser_sessions: first["browserSessions"] == 1,
+                resumes,
+                secret: secret.clone(),
+                away: None,
                 web,
             },
         );
@@ -360,13 +380,84 @@ impl State {
             room.bump();
         }
         let events = room.directory(operator).subscribe();
-        out.event(
-            json!({"type":"ready","wire":2,"version":*events.borrow(),"legacy":visible,
-            "leaseMs":LEASE_MS,"maxFrame":65536}),
-        );
+        let mut ready = json!({"type":"ready","wire":2,"version":*events.borrow(),"legacy":visible,
+            "leaseMs":LEASE_MS,"maxFrame":65536});
         if hosting {
             room.update_watches();
         }
+        if resumes && !hosting {
+            ready["resume"] = json!(format!("{account}.{secret}"));
+            ready["resumeMs"] = json!(AWAY_MS);
+        }
+        self.offer_relay(first, &account, id, &mut ready)?;
+        out.event(ready);
+        Ok(Session::Control {
+            account,
+            events: Some(events),
+        })
+    }
+
+    // Spares a round trip: the peer already said it will want the relay.
+    fn offer_relay(
+        &mut self,
+        first: &Value,
+        account: &str,
+        id: u64,
+        ready: &mut Value,
+    ) -> Result<()> {
+        if first["relay"] != 1 {
+            return Ok(());
+        }
+        let room = &self.rooms[account];
+        let ticket = self.tickets.issue(
+            account,
+            &room.clients[&id].device,
+            Kind::Relay(id),
+            room.tier.tickets,
+        )?;
+        ready["relayTicket"] = json!(ticket);
+        Ok(())
+    }
+
+    // The directory kept enforcing every grant while the recipient was away, so
+    // its channels continue exactly as they are. Unknown secrets start over.
+    fn resume(&mut self, first: &Value, out: Outbox) -> Result<Session> {
+        let (account, secret) = string(first, "resume")?.split_once('.').ok_or(Error(403))?;
+        let account = account.to_owned();
+        let room = self.rooms.get_mut(&account).ok_or(Error(403))?;
+        let old = *room
+            .clients
+            .iter()
+            .find(|(_, ep)| ep.secret == secret && ep.resumes && ep.services.is_empty())
+            .filter(|(_, ep)| ep.present())
+            .ok_or(Error(403))?
+            .0;
+        room.leave_relay(old);
+        let id = out.id;
+        let mut endpoint = room.clients.remove(&old).unwrap();
+        endpoint.out.close(4000);
+        endpoint.out = out.clone();
+        endpoint.away = None;
+        let device = endpoint.device.clone();
+        room.clients.insert(id, endpoint);
+        let mut kept = Vec::new();
+        for (key, c) in &mut room.channels {
+            if c.device == old {
+                c.device = id;
+                kept.push(*key);
+            }
+        }
+        let operator =
+            self.store
+                .db
+                .query_row("SELECT operator FROM devices WHERE id=?", [&device], |r| {
+                    r.get(0)
+                })?;
+        let events = self.rooms[&account].directory(operator).subscribe();
+        let mut ready = json!({"type":"ready","wire":2,"version":*events.borrow(),"channels":kept,
+            "leaseMs":LEASE_MS,"maxFrame":65536,"resumeMs":AWAY_MS});
+        self.offer_relay(first, &account, id, &mut ready)?;
+        out.event(ready);
         Ok(Session::Control {
             account,
             events: Some(events),
@@ -522,7 +613,7 @@ impl State {
                         continue;
                     }
                     let peer = &room.clients[&c.device];
-                    if peer.out.open() {
+                    if peer.present() {
                         c.lease
                             .store((now() + LEASE_MS).min(c.expires), Ordering::Release);
                         granted.push(key);
@@ -772,10 +863,11 @@ impl Room {
         c.accepted = true;
         c.lease
             .store((now() + LEASE_MS).min(c.expires), Ordering::Release);
+        let resumes = self.clients[&id].resumes && self.clients[&c.device].resumes;
         for (target, peer) in [(id, c.nonce.as_str()), (c.device, nonce)] {
-            self.clients[&target]
-                .out
-                .event(json!({"type":"connected","id":route,"channel":key,"nonce":peer}));
+            self.clients[&target].out.event(
+                json!({"type":"connected","id":route,"channel":key,"nonce":peer,"resumes":resumes}),
+            );
         }
         self.connect_data(key);
         Ok(())
@@ -828,7 +920,14 @@ impl Room {
         if endpoint.relay.as_ref().is_none_or(|p| p.out.id != socket) {
             return;
         }
-        endpoint.relay = None;
+        self.leave_relay(id);
+    }
+
+    fn leave_relay(&mut self, id: u64) {
+        let Some(port) = self.clients.get_mut(&id).and_then(|ep| ep.relay.take()) else {
+            return;
+        };
+        port.out.close(4000);
         for (key, c) in &self.channels {
             if let Ok(other) = c.peer(id) {
                 let peer = &self.clients[&other];
@@ -879,6 +978,45 @@ impl Room {
         for key in keys {
             self.end_channel(key, code);
         }
+    }
+
+    // A lost connection says nothing about the recipient's grants. Keep the
+    // channels whose host can wait, and let the lease checks end them on revocation.
+    pub fn lose(&mut self, id: u64) {
+        let Some(ep) = self.clients.get_mut(&id) else {
+            return;
+        };
+        if !ep.resumes || !ep.services.is_empty() {
+            return self.disconnect(id, 4000);
+        }
+        ep.out.close(4000);
+        ep.away = Some(now() + AWAY_MS);
+        self.leave_relay(id);
+        let ended = self
+            .channels
+            .iter()
+            .filter(|(_, c)| c.device == id && !(c.accepted && self.clients[&c.host].resumes))
+            .map(|(&k, _)| k)
+            .collect::<Vec<_>>();
+        for key in ended {
+            self.end_channel(key, 4000);
+        }
+    }
+
+    pub fn expire_away(&mut self) {
+        let gone = self
+            .clients
+            .iter()
+            .filter(|(_, ep)| ep.away.is_some() && !ep.present())
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
+        for id in gone {
+            self.disconnect(id, 4000);
+        }
+    }
+
+    pub fn waiting(&self) -> bool {
+        !self.channels.is_empty() || self.clients.values().any(|ep| ep.away.is_some())
     }
 
     pub fn disconnect(&mut self, id: u64, code: u16) {

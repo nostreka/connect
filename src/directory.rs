@@ -435,7 +435,8 @@ impl State {
                 return false;
             };
             room.expire_channels();
-            !room.channels.is_empty()
+            room.expire_away();
+            room.waiting()
         });
         if self.cleaned.elapsed().as_secs() > 60 {
             self.cleaned = Instant::now();

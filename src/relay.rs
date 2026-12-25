@@ -27,6 +27,8 @@ use tokio::{
 
 const FRAME: usize = 64 * 1024;
 const STALL: Duration = Duration::from_secs(15);
+// A recipient opens its relay socket ahead of the ticket, over links with seconds of delay.
+const HELLO: Duration = Duration::from_secs(20);
 pub type Lease = Arc<AtomicI64>;
 
 pub fn live(lease: &Lease) -> bool {
@@ -245,11 +247,17 @@ pub enum Session {
 }
 
 impl Session {
-    fn unregister(self, id: u64, state: &mut crate::directory::State) {
+    fn unregister(self, id: u64, code: u16, state: &mut crate::directory::State) {
         match self {
             Self::Control { account, .. } => {
                 if let Some(room) = state.rooms.get_mut(&account) {
-                    room.disconnect(id, 4000);
+                    // A goodbye or a refused message gives up the channels, a lost connection does not.
+                    if matches!(code, 1000 | 4003) {
+                        room.disconnect(id, 4000);
+                    } else {
+                        room.lose(id);
+                        state.busy.insert(account);
+                    }
                 }
             }
             Self::Data { account, owner, .. } => {
@@ -352,8 +360,13 @@ async fn serve(
             if matches!(message, Message::Ping(_)) {
                 continue;
             }
-            if matches!(message, Message::Close(_)) {
-                return 1000;
+            if let Message::Close(frame) = message {
+                // A peer moving to a new connection may still reach us on the old one.
+                return if frame.is_some_and(|f| f.code == 4001) {
+                    4001
+                } else {
+                    1000
+                };
             }
             if let Message::Text(ref text) = message
                 && (!incoming.take(1, 64, 256) || !signal.take(text.len(), 64 * 1024, 256 * 1024))
@@ -446,7 +459,7 @@ async fn serve(
     };
     out.close(code);
     let id = out.id;
-    dir.cleanup(move |state| session.unregister(id, state))
+    dir.cleanup(move |state| session.unregister(id, code, state))
         .await;
     code
 }
@@ -465,7 +478,7 @@ pub async fn run(
     let auth = tokio::select! {
         biased;
         _ = restart.changed() => None,
-        first = timeout(Duration::from_secs(5), socket.recv()) => {
+        first = timeout(HELLO, socket.recv()) => {
             Some(match first {
                 Ok(Some(Ok(Message::Text(text)))) => connected(&text, &dir, kind, out.clone()).await,
                 _ => Err(Error(400)),
@@ -484,7 +497,7 @@ pub async fn run(
     };
     // Tungstenite queues the reply to a peer-initiated close itself. Sending
     // a second Close drops that reply and reports 1006 to the reconnecting peer.
-    if code == 1000 {
+    if matches!(code, 1000 | 4001) {
         let _ = timeout(Duration::from_secs(1), socket.flush()).await;
         return;
     }
