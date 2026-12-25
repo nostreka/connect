@@ -72,7 +72,7 @@ impl Store {
     pub(super) fn people(&self, ctx: &DeviceCtx<'_>, account: &str) -> Result<Value> {
         let mut stmt = self.db.prepare_cached(
             "SELECT p.id,p.home,p.peer,p.issuer,m.publicKey,
-            CASE WHEN p.home=?1 THEN p.box END, q.id,d.publicKey
+            CASE WHEN ?1 IN (p.home,p.issuer) THEN p.box END, q.id,d.publicKey
             FROM person_consents p JOIN devices h ON h.id=p.home JOIN devices m ON m.id=p.issuer
             LEFT JOIN person_consents q ON q.home=p.peer AND q.peer=p.home
             LEFT JOIN devices d ON d.id=q.home AND d.account!=h.account

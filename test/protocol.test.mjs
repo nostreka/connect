@@ -677,6 +677,10 @@ test("person relay requires both home managers and either can end the live pair"
     assert.equal((await post(srv, "person", left.owner.token, p)).status, 204);
     assert.deepEqual((await status(right.owner)).people, []);
     assert.deepEqual((await status(left.operator)).people, []);
+    // The owner recognizes a waiting contact by the name it sealed itself.
+    const [waiting] = (await status(left.owner)).people;
+    assert.equal(waiting.box, p.box);
+    assert.equal(waiting.other, null);
     assert.equal(await dialWs(t, srv.origin, hello).closed(), 4003);
     assert.equal((await post(srv, "person", right.owner.token, q)).status, 204);
     const home = await status(left.operator);

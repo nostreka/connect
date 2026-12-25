@@ -42,6 +42,8 @@ button { cursor: pointer; font: inherit }
 #devices button::after { content: "Block"; grid-column: 2; grid-row: 1 / 3; font-size: .9rem }
 #devices span { font-size: .88rem; color: var(--muted); text-wrap: balance }
 #devices button:focus-visible, #sign-out:focus-visible, #cancel:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px }
+#devices.chosen li { display: grid; gap: 2px; padding: 14px 18px; border: 1px solid var(--line); border-radius: 12px; overflow-wrap: anywhere }
+#devices.chosen ~ #continue { margin-top: 16px }
 @media (max-width: 390px) {
   #devices button { padding: 12px 14px }
   #devices button::after { grid-row: 1; line-height: 1 }
