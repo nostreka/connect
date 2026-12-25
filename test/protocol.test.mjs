@@ -716,7 +716,7 @@ async function control(t, srv, device, services = [], extra = {}) {
   assert.equal(relay, srv.origin.replace(/^http/, "ws") + "/v2/relay");
   const hello = { ticket, wire, services, ...extra };
   const connection = dialWs(t, srv.origin, hello, "/v2/control");
-  const ready = await connection.event("ready");
+  const ready = connection.hello = await connection.event("ready");
   assert.equal(ready.leaseMs, 15000);
   assert.equal(await dialWs(t, srv.origin, hello, "/v2/control").closed(), 4003);
   return connection;
@@ -750,6 +750,100 @@ test("shutdown announces service restart on control and relay", { timeout: 10000
   const data = await relay(t, srv, device);
   await srv.stop();
   assert.deepEqual(await Promise.all([device.closed(), data.closed()]), [1012, 1012]);
+});
+
+// A lost connection used to end every channel, so each dropout downloaded all conversations again.
+// Waiting must not outlive a withdrawal, a goodbye or a host that cannot wait.
+test("a lost recipient takes its channels back unless access ended meanwhile", { timeout: 20000 }, async t => {
+  const srv = await start(t);
+  const { owner, operator, host, tet } = await enrolled(srv);
+  const resume = async token => {
+    const next = dialWs(t, srv.origin, { wire: 2, resume: token, relay: 1 }, "/v2/control");
+    next.hello = await next.event("ready");
+    return next;
+  };
+  const refused = token => dialWs(t, srv.origin, { wire: 2, resume: token }, "/v2/control").closed();
+  const op = await control(t, srv, operator, ["host", "tet"], { resumes: 1 });
+  assert.equal(op.hello.resume, undefined);
+  const to = await relay(t, srv, op);
+  const device = await control(t, srv, owner, [], { resumes: 1, relay: 1 });
+  const token = device.hello.resume;
+  const a = await openChannel(device, op, host), b = await openChannel(device, op, tet);
+  const from = dialWs(t, srv.origin, { ticket: device.hello.relayTicket, wire: 2 }, "/v2/relay");
+  await from.event("ready");
+  for (const endpoint of [device, op]) for (let i = 0; i < 2; i++) await endpoint.event("relayed");
+
+  device.ws.close(4001);
+  for (let i = 0; i < 2; i++) await op.event("unrelayed");
+  op.send({ type: "lease", channels: [a, b], challenge: "away" });
+  assert.deepEqual((await op.event("lease")).channels.sort(), [a, b].sort());
+  assert.equal(await refused(token.slice(0, -4) + "AAAA"), 4003);
+
+  const back = await resume(token);
+  assert.deepEqual(back.hello.channels.sort(), [a, b].sort());
+  const data = dialWs(t, srv.origin, { ticket: back.hello.relayTicket, wire: 2 }, "/v2/relay");
+  await data.event("ready");
+  for (const endpoint of [back, op]) for (let i = 0; i < 2; i++) await endpoint.event("relayed");
+  const forwards = async socket => {
+    const packet = randomBytes(256);
+    packet.writeUInt32BE(a);
+    packet[4] = 0;
+    socket.ws.send(packet);
+    assert.deepEqual(await to.next(), packet);
+  };
+  await forwards(data);
+
+  // The recipient can notice first, while the old socket still looks open.
+  const moved = await resume(token);
+  assert.equal(await back.closed(), 4000);
+  for (let i = 0; i < 2; i++) await op.event("unrelayed");
+  moved.ws.close(4001);
+  await moved.closed();
+
+  // Its next relay socket needs no ticket and can overtake the control socket.
+  const quick = dialWs(t, srv.origin, { wire: 2, resume: token }, "/v2/relay");
+  await quick.event("ready");
+  for (let i = 0; i < 2; i++) await op.event("relayed");
+  const both = await resume(token);
+  assert.equal(both.hello.relayTicket, undefined);
+  for (let i = 0; i < 2; i++) await both.event("relayed");
+  await forwards(quick);
+  both.ws.close(4001);
+  await both.closed();
+  for (let i = 0; i < 2; i++) await op.event("unrelayed");
+  assert.equal((await post(srv, "revoke", owner.token, { id: host.id })).status, 204);
+  assert.equal((await op.event("closed")).channel, a);
+  const last = await resume(token);
+  assert.deepEqual(last.hello.channels, [b]);
+  last.ws.close(1000);
+  assert.equal((await op.event("closed")).channel, b);
+  assert.equal(await refused(token), 4003);
+
+  // An older host cannot wait, so its channel ends at once.
+  op.ws.close(1000);
+  await op.closed();
+  const older = await control(t, srv, operator, ["host", "tet"]);
+  const again = await control(t, srv, owner, [], { resumes: 1 });
+  const c = await openChannel(again, older, tet);
+  again.ws.close(4001);
+  assert.equal((await older.event("closed")).channel, c);
+  await resume(again.hello.resume);
+  assert.equal((await post(srv, "remove", owner.token, { id: operator.id })).status, 204);
+});
+
+// Failing to prepare the relay ticket used to leave the endpoint without a socket and lose its channels.
+test("a used-up ticket limit does not cost a returning recipient its channels", { timeout: 20000 }, async t => {
+  const srv = await start(t);
+  const { owner, operator, host } = await enrolled(srv);
+  const op = await control(t, srv, operator, ["host"], { resumes: 1 });
+  const device = await control(t, srv, owner, [], { resumes: 1 });
+  const channel = await openChannel(device, op, host);
+  while ((await post(srv, "/v2/attach", owner.token)).status === 200);
+  device.ws.close(4001);
+  await device.closed();
+  const back = dialWs(t, srv.origin, { wire: 2, resume: device.hello.resume, relay: 1 }, "/v2/control");
+  const { channels, relayTicket } = await back.event("ready");
+  assert.deepEqual([channels, relayTicket], [[channel], undefined]);
 });
 
 // Revoking one guidance scope must leave the contact and other Spaces on that home usable.

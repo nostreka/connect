@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Sockets exchange bounded ciphertext without a trip through the directory.
-// A binding exists only while both controls and the grant are live.
+// A binding exists only while both endpoints and the grant are live.
 use crate::{
     directory::Directory,
     error::{Error, Result, ensure},
@@ -27,6 +27,8 @@ use tokio::{
 
 const FRAME: usize = 64 * 1024;
 const STALL: Duration = Duration::from_secs(15);
+// A recipient opens its relay socket ahead of the ticket, over links with seconds of delay.
+const HELLO: Duration = Duration::from_secs(20);
 pub type Lease = Arc<AtomicI64>;
 
 pub fn live(lease: &Lease) -> bool {
@@ -230,6 +232,8 @@ impl Port {
 pub enum Session {
     Control {
         account: String,
+        // Outlives the socket when the recipient takes its endpoint back.
+        owner: u64,
         events: Option<watch::Receiver<String>>,
     },
     Data {
@@ -245,11 +249,19 @@ pub enum Session {
 }
 
 impl Session {
-    fn unregister(self, id: u64, state: &mut crate::directory::State) {
+    fn unregister(self, id: u64, code: u16, state: &mut crate::directory::State) {
         match self {
-            Self::Control { account, .. } => {
-                if let Some(room) = state.rooms.get_mut(&account) {
-                    room.disconnect(id, 4000);
+            Self::Control { account, owner, .. } => {
+                if let Some(room) = state.rooms.get_mut(&account)
+                    && room.clients.get(&owner).is_some_and(|ep| ep.out.id == id)
+                {
+                    // A goodbye or a refused message gives up the channels, a lost connection does not.
+                    if matches!(code, 1000 | 4003) {
+                        room.disconnect(owner, 4000);
+                    } else {
+                        room.lose(owner);
+                        state.busy.insert(account);
+                    }
                 }
             }
             Self::Data { account, owner, .. } => {
@@ -273,11 +285,12 @@ impl Session {
         out: &Outbox,
     ) -> Result<()> {
         match (self, msg) {
-            (Self::Control { account, .. }, Message::Text(text)) => {
+            (Self::Control { account, owner, .. }, Message::Text(text)) => {
                 let value: Value = serde_json::from_str(&text)?;
                 let key = account.clone();
-                let id = out.id;
-                dir.call(move |state| state.control(&key, id, &value)).await
+                let (id, socket) = (*owner, out.id);
+                dir.call(move |state| state.control(&key, id, socket, &value))
+                    .await
             }
             (Self::Legacy { port, .. }, Message::Binary(b)) => {
                 timeout(STALL, port.forward(dir, shared, 0, b))
@@ -352,8 +365,13 @@ async fn serve(
             if matches!(message, Message::Ping(_)) {
                 continue;
             }
-            if matches!(message, Message::Close(_)) {
-                return 1000;
+            if let Message::Close(frame) = message {
+                // A peer moving to a new connection may still reach us on the old one.
+                return if frame.is_some_and(|f| f.code == 4001) {
+                    4001
+                } else {
+                    1000
+                };
             }
             if let Message::Text(ref text) = message
                 && (!incoming.take(1, 64, 256) || !signal.take(text.len(), 64 * 1024, 256 * 1024))
@@ -446,7 +464,7 @@ async fn serve(
     };
     out.close(code);
     let id = out.id;
-    dir.cleanup(move |state| session.unregister(id, state))
+    dir.cleanup(move |state| session.unregister(id, code, state))
         .await;
     code
 }
@@ -465,9 +483,10 @@ pub async fn run(
     let auth = tokio::select! {
         biased;
         _ = restart.changed() => None,
-        first = timeout(Duration::from_secs(5), socket.recv()) => {
+        first = timeout(HELLO, socket.recv()) => {
             Some(match first {
                 Ok(Some(Ok(Message::Text(text)))) => connected(&text, &dir, kind, out.clone()).await,
+                Err(_) => Err(Error(408)),
                 _ => Err(Error(400)),
             })
         }
@@ -478,13 +497,15 @@ pub async fn run(
         Some(Ok(session)) => {
             serve(&mut socket, session, dir, shared, out, inbox, &mut restart).await
         }
+        // A late hello is a slow link, not a refusal.
+        Some(Err(Error(408))) => 4000,
         Some(Err(Error(409))) => 4009,
         Some(Err(Error(429 | 503))) => 4008,
         _ => 4003,
     };
     // Tungstenite queues the reply to a peer-initiated close itself. Sending
     // a second Close drops that reply and reports 1006 to the reconnecting peer.
-    if code == 1000 {
+    if matches!(code, 1000 | 4001) {
         let _ = timeout(Duration::from_secs(1), socket.flush()).await;
         return;
     }
