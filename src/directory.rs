@@ -583,6 +583,8 @@ impl State {
 
     fn status(&mut self, d: &Value, body: &Value, wait: bool) -> Result<Reply> {
         validate_wait(body)?;
+        self.store
+            .record_contact(d["id"].as_str().ok_or(Error(403))?)?;
         let account = d["account"].as_str().unwrap_or_default();
         // A woken poll is evaluated again. Never replay its older build report.
         if wait && body.get("build").is_some() && self.store.report_build(d, body)? {
@@ -595,8 +597,6 @@ impl State {
                 return room.wait(status, 20_000);
             }
         }
-        self.store
-            .record_contact(d["id"].as_str().ok_or(Error(403))?)?;
         let tier = self.tier(account)?;
         let mut result = self.store.dispatch(d, "status", body, tier)?;
         result["fleet"] = json!(1);

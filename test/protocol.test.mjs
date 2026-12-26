@@ -1350,8 +1350,16 @@ test("an installed browser reports its last contact at most once per hour", asyn
   const recent = Date.now() - 600_000;
   set(recent);
   assert.equal((await row(owner.id)).lastUsed, recent);
+  const { version } = (await post(srv, "status", owner.token)).json;
   set(Date.now() - 40 * 24 * 3_600_000);
-  assert.ok((await row(owner.id)).lastUsed >= before);
+  const waiting = post(srv, "status", owner.token, { version, wait: true });
+  await delay(300);
+  const db = new DatabaseSync(join(srv.data, "connect.sqlite"));
+  const seen = db.prepare("SELECT lastSeen FROM devices WHERE id=?").get(owner.id).lastSeen;
+  db.close();
+  assert.ok(seen >= before);
+  assert.equal((await post(srv, "cancel", (await linkDevice(srv, srv.token())).token, {})).status, 204);
+  await waiting;
 });
 
 // The one-time cleanup must leave installed devices and still-live temporary grants alone.
