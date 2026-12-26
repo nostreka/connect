@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS devices (
   operator INTEGER NOT NULL DEFAULT 0, services TEXT NOT NULL DEFAULT '[]',
   blocked INTEGER NOT NULL DEFAULT 0, temporaryUntil INTEGER,
   approvedBy TEXT, keyBox TEXT, keySender TEXT, sessionLastUsed INTEGER, build INTEGER,
-  vaulted INTEGER NOT NULL DEFAULT 0
+  vaulted INTEGER NOT NULL DEFAULT 0, lastSeen INTEGER
 );
 CREATE INDEX IF NOT EXISTS membership ON devices(account);
 CREATE INDEX IF NOT EXISTS pending ON devices(expires);
@@ -215,6 +215,7 @@ struct RosterRow {
     session_last_used: Option<i64>,
     build: Option<i64>,
     vaulted: bool,
+    last_seen: Option<i64>,
 }
 
 struct RouteRef {
@@ -529,6 +530,9 @@ impl Store {
         if !fields.contains("vaulted") {
             db.execute_batch("ALTER TABLE devices ADD COLUMN vaulted INTEGER NOT NULL DEFAULT 0")?;
         }
+        if !fields.contains("lastSeen") {
+            db.execute_batch("ALTER TABLE devices ADD COLUMN lastSeen INTEGER")?;
+        }
         if fields.contains("web") {
             db.execute_batch(
                 "DELETE FROM devices WHERE web!=0; ALTER TABLE devices DROP COLUMN web;",
@@ -629,7 +633,7 @@ impl Store {
     fn roster(&self, account: &str, now_ms: i64) -> Result<Vec<RosterRow>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT id, publicKey, expires, approvedBy, manager, operator, blocked, \
-             services, keyBox IS NOT NULL AS sidebar, sessionLastUsed, build, vaulted \
+             services, keyBox IS NOT NULL AS sidebar, sessionLastUsed, build, vaulted, lastSeen \
              FROM devices WHERE account = ?1 AND (expires IS NULL OR expires > ?2) ORDER BY rowid",
         )?;
         let rows = stmt.query_map(params![account, now_ms], |row| {
@@ -646,6 +650,7 @@ impl Store {
                 session_last_used: row.get(9)?,
                 build: row.get(10)?,
                 vaulted: row.get(11)?,
+                last_seen: row.get(12)?,
             })
         })?;
         let mut out = Vec::new();
@@ -821,6 +826,19 @@ impl Store {
                  AND sessionLastUsed>?3 AND sessionLastUsed<=?1-?4",
             )?
             .execute(params![time, device, cutoff, hour_ms])?;
+        Ok(())
+    }
+
+    // An installed browser has no idle limit. Its last contact, written at most
+    // once per hour, only helps people tell their browsers apart.
+    pub fn record_contact(&self, device: &str) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "UPDATE devices SET lastSeen=?1 WHERE id=?2 AND operator=0 AND vaulted=0
+                 AND expires IS NULL AND temporaryUntil IS NULL AND sessionLastUsed IS NULL
+                 AND (lastSeen IS NULL OR lastSeen<=?1-3600000)",
+            )?
+            .execute(params![now(), device])?;
         Ok(())
     }
 
@@ -1337,6 +1355,8 @@ impl Store {
             if let Some(last_used) = row.session_last_used {
                 device["session"] = json!(true);
                 device["lastUsed"] = json!(last_used);
+            } else if let Some(last_seen) = row.last_seen {
+                device["lastUsed"] = json!(last_seen);
             }
             devices.push(device);
         }

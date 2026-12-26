@@ -440,6 +440,9 @@ impl State {
         });
         if self.cleaned.elapsed().as_secs() > 60 {
             self.cleaned = Instant::now();
+            for device in self.rooms.values().flat_map(Room::recipients) {
+                let _ = self.store.record_contact(device);
+            }
             let _ = sync::collect(&self.store.db);
             let _ = self
                 .store
@@ -580,6 +583,8 @@ impl State {
 
     fn status(&mut self, d: &Value, body: &Value, wait: bool) -> Result<Reply> {
         validate_wait(body)?;
+        self.store
+            .record_contact(d["id"].as_str().ok_or(Error(403))?)?;
         let account = d["account"].as_str().unwrap_or_default();
         // A woken poll is evaluated again. Never replay its older build report.
         if wait && body.get("build").is_some() && self.store.report_build(d, body)? {
