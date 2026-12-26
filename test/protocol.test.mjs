@@ -1331,6 +1331,29 @@ test("session approval excludes elevated roles and only recipient route requests
   assert.equal((await state()).code, "revoked");
 });
 
+// An installed browser has no idle limit, so its last contact must never look like a session's.
+test("an installed browser reports its last contact at most once per hour", async t => {
+  const srv = await start(t);
+  const { owner, operator } = await enrolled(srv);
+  const before = Date.now();
+  const row = async id => (await post(srv, "status", owner.token)).json.devices.find(d => d.id === id);
+  await post(srv, "status", operator.token);
+  const me = await row(owner.id);
+  assert.ok(me.lastUsed >= before - 3_600_000);
+  assert.equal(me.session, undefined);
+  assert.equal((await row(operator.id)).lastUsed, undefined);
+  const set = value => {
+    const db = new DatabaseSync(join(srv.data, "connect.sqlite"));
+    db.prepare("UPDATE devices SET lastSeen=? WHERE id=?").run(value, owner.id);
+    db.close();
+  };
+  const recent = Date.now() - 600_000;
+  set(recent);
+  assert.equal((await row(owner.id)).lastUsed, recent);
+  set(Date.now() - 40 * 24 * 3_600_000);
+  assert.ok((await row(owner.id)).lastUsed >= before);
+});
+
 // The one-time cleanup must leave installed devices and still-live temporary grants alone.
 test("session migration removes only old temporary approvals with no live routes", async t => {
   const srv = await start(t);
@@ -1344,7 +1367,7 @@ test("session migration removes only old temporary approvals with no live routes
   const desktop = await enroll(false), expired = await enroll(true), live = await enroll(true);
   await srv.stop();
   const db = new DatabaseSync(join(srv.data, "connect.sqlite"));
-  db.exec("DROP INDEX sessions; ALTER TABLE devices DROP COLUMN sessionLastUsed;");
+  db.exec("DROP INDEX sessions; ALTER TABLE devices DROP COLUMN sessionLastUsed; ALTER TABLE devices DROP COLUMN lastSeen;");
   db.prepare("DELETE FROM routes WHERE id=?").run(desktop.route.id);
   db.prepare("UPDATE routes SET temporaryUntil=1 WHERE id=?").run(expired.route.id);
   db.close();

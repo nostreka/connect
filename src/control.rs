@@ -1082,6 +1082,14 @@ impl Room {
         }
     }
 
+    // Recipients with an open control socket. They may send no other request for days.
+    pub fn recipients(&self) -> impl Iterator<Item = &str> {
+        self.clients
+            .values()
+            .filter(|ep| ep.services.is_empty() && ep.out.open())
+            .map(|ep| ep.device.as_str())
+    }
+
     pub fn online(&self, device: &str) -> bool {
         self.clients
             .values()

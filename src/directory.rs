@@ -440,6 +440,9 @@ impl State {
         });
         if self.cleaned.elapsed().as_secs() > 60 {
             self.cleaned = Instant::now();
+            for device in self.rooms.values().flat_map(Room::recipients) {
+                let _ = self.store.record_contact(device);
+            }
             let _ = sync::collect(&self.store.db);
             let _ = self
                 .store
@@ -592,6 +595,8 @@ impl State {
                 return room.wait(status, 20_000);
             }
         }
+        self.store
+            .record_contact(d["id"].as_str().ok_or(Error(403))?)?;
         let tier = self.tier(account)?;
         let mut result = self.store.dispatch(d, "status", body, tier)?;
         result["fleet"] = json!(1);
