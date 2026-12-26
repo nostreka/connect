@@ -11,8 +11,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: connect-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+  # A pull request keeps only its newest run. Every push to main finishes, because a release takes
+  # the image from the green run of its commit.
+  group: connect-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lookup:
