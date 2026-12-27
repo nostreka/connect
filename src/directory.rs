@@ -283,7 +283,9 @@ impl Room {
             let service = route["service"].as_str().unwrap_or_default();
             let online = self.clients.values().any(|ep| ep.serves(host, service));
             let legacy = self.legacy.get(id);
-            let mode = if online {
+            let mode = if route["contactOnly"] == true {
+                "offline"
+            } else if online {
                 "control"
             } else if legacy.is_some_and(Pair::listening) {
                 "legacy"
@@ -780,7 +782,7 @@ impl State {
                 return Ok(Reply::Json(Value::Null));
             }
         }
-        let value = if action == "browser" {
+        let value = if matches!(action, "browser" | "contactonly") {
             self.access(|s| {
                 let result = s.store.dispatch_in_transaction(&d, action, body, tier)?;
                 s.invalidate(account)?;
