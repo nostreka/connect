@@ -216,6 +216,7 @@ struct RosterRow {
     build: Option<i64>,
     vaulted: bool,
     last_seen: Option<i64>,
+    contact_only: bool,
 }
 
 struct RouteRef {
@@ -458,6 +459,11 @@ impl Store {
             }
             names
         };
+        if !fields.contains("contactOnly") {
+            db.execute_batch(
+                "ALTER TABLE devices ADD COLUMN contactOnly INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
         if !fields.contains("services") {
             db.execute_batch("ALTER TABLE devices ADD COLUMN services TEXT NOT NULL DEFAULT '[]'")?;
         }
@@ -633,7 +639,7 @@ impl Store {
     fn roster(&self, account: &str, now_ms: i64) -> Result<Vec<RosterRow>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT id, publicKey, expires, approvedBy, manager, operator, blocked, \
-             services, keyBox IS NOT NULL AS sidebar, sessionLastUsed, build, vaulted, lastSeen \
+             services, keyBox IS NOT NULL AS sidebar, sessionLastUsed, build, vaulted, lastSeen, contactOnly \
              FROM devices WHERE account = ?1 AND (expires IS NULL OR expires > ?2) ORDER BY rowid",
         )?;
         let rows = stmt.query_map(params![account, now_ms], |row| {
@@ -651,6 +657,7 @@ impl Store {
                 build: row.get(10)?,
                 vaulted: row.get(11)?,
                 last_seen: row.get(12)?,
+                contact_only: row.get(13)?,
             })
         })?;
         let mut out = Vec::new();
@@ -954,6 +961,7 @@ impl Store {
                 "SELECT r.hostAuth, r.deviceAuth FROM routes r JOIN devices h ON h.id=r.host \
                  JOIN devices d ON d.id=r.device \
                  WHERE r.id=?1 AND r.pending=0 AND (?2 IS NULL OR h.account=?2) \
+                 AND (r.service!='manage' OR h.contactOnly=0) \
                  AND (d.temporaryUntil IS NULL OR d.temporaryUntil>?3) \
                  AND (d.sessionLastUsed IS NULL OR d.sessionLastUsed>?4) \
                  AND (r.temporaryUntil IS NULL OR r.temporaryUntil>?3)",
@@ -1130,6 +1138,16 @@ impl Store {
                 self.adopt(&ctx, account, body, tier, now_ms, in_tx)?;
                 Ok(Value::Null)
             }
+            "contactonly" => {
+                // A former dedicated Tet can only narrow its own pairing, permanently.
+                ensure(
+                    ctx.operator && serde_json::from_str::<Value>(ctx.services)? == json!(["tet"]),
+                    403,
+                )?;
+                self.db
+                    .execute("UPDATE devices SET contactOnly=1 WHERE id=?1", [ctx.id])?;
+                Ok(Value::Null)
+            }
             "person" => self.consent(&ctx, account, body, tier.devices),
             "browser" => self.run_tx(in_tx, |this| this.browser(&ctx, account, body, tier)),
             "grant" => {
@@ -1300,7 +1318,7 @@ impl Store {
         // its own sealed grants and cannot change anyone's access.
         let installed = !ctx.operator && self.find(ctx.id)?.is_some_and(|d| !d.session);
         let overview = ctx.manager || (body["overview"] == true && installed);
-        let routes = self.routes(
+        let mut routes = self.routes(
             ctx,
             account,
             overview,
@@ -1308,6 +1326,7 @@ impl Store {
             body["browserSessions"] == 1,
         )?;
         let mut devices = Vec::new();
+        let mut contact_only = Vec::new();
         let mut sync_available = false;
         let roster = self.roster(account, now_ms)?;
         let mut map = Map::new();
@@ -1333,6 +1352,9 @@ impl Store {
                             && routes
                                 .iter()
                                 .any(|r| r["device"] == row.id || r["host"] == row.id))));
+            if row.contact_only && (visible || routes.iter().any(|r| r["host"] == row.id)) {
+                contact_only.push(row.id.clone());
+            }
             if !visible {
                 continue;
             }
@@ -1361,6 +1383,22 @@ impl Store {
             devices.push(device);
         }
 
+        // Old sessions require every pinned device envelope to resume. Keep their
+        // inert management pin offline. No operator can receive or use it.
+        routes.retain_mut(|r| {
+            if r["service"] != "manage"
+                || !contact_only.iter().any(|id| r["host"] == *id)
+                || r["pending"] == true
+            {
+                return true;
+            }
+            if ctx.operator || body["contactOnly"] == 1 {
+                return false;
+            }
+            r["contactOnly"] = json!(true);
+            true
+        });
+        map.insert("contactOnly".into(), json!(contact_only));
         map.insert("status".into(), json!("connected"));
         map.insert("manager".into(), json!(ctx.manager));
         map.insert("devices".into(), Value::Array(devices));

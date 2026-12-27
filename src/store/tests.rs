@@ -1294,7 +1294,7 @@ fn manage_service_grants_and_boundaries() -> Result<()> {
     let home_manage = make_route(&home.id, &browser.id, "manage");
     let owner_manage = make_route(&worker.id, &owner.id, "manage");
     call(&mut store, &owner, "grant", worker_manage.clone())?;
-    call(&mut store, &owner, "grant", home_manage)?;
+    call(&mut store, &owner, "grant", home_manage.clone())?;
     call(&mut store, &owner, "grant", owner_manage)?;
 
     // Duplicate (host, device, manage) conflicts with 409.
@@ -1378,6 +1378,57 @@ fn manage_service_grants_and_boundaries() -> Result<()> {
             .unwrap_err()
             .0,
         400
+    );
+
+    for refused in [&owner, &browser, &worker, &storage] {
+        assert_eq!(
+            call(&mut store, refused, "contactonly", json!({}))
+                .unwrap_err()
+                .0,
+            403
+        );
+    }
+    let contact = home_manage["id"].as_str().unwrap();
+    assert!(store.authorize(contact, None, None)?.is_some());
+    for _ in 0..2 {
+        call(&mut store, &home, "contactonly", json!({}))?;
+        assert!(store.authorize(contact, None, None)?.is_none());
+        assert!(
+            store
+                .authorize(worker_manage["id"].as_str().unwrap(), None, None)?
+                .is_some()
+        );
+    }
+    let modern = call(&mut store, &browser, "status", json!({"contactOnly":1}))?;
+    assert_eq!(modern["contactOnly"], json!([home.id]));
+    let list = modern["routes"].as_array().unwrap();
+    assert!(
+        list.iter()
+            .any(|r| r["host"] == home.id && r["service"] == "tet")
+    );
+    assert!(!list.iter().any(|r| r["id"] == contact));
+    let legacy = call(&mut store, &browser, "status", json!({}))?;
+    assert!(
+        legacy["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == contact && r["contactOnly"] == true)
+    );
+    let stale = make_route(&home.id, &owner.id, "manage");
+    call(&mut store, &owner, "grant", stale.clone())?;
+    assert!(
+        store
+            .authorize(stale["id"].as_str().unwrap(), None, None)?
+            .is_none()
+    );
+    let operator = call(&mut store, &home, "status", json!({}))?;
+    assert!(
+        !operator["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["service"] == "manage")
     );
 
     // Revoking `manage` retires only the management route while preserving everyday `host` access.
