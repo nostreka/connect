@@ -782,7 +782,7 @@ impl State {
                 return Ok(Reply::Json(Value::Null));
             }
         }
-        let value = if matches!(action, "browser" | "contactonly") {
+        let value = if matches!(action, "browser" | "contactonly" | "grant") {
             self.access(|s| {
                 let result = s.store.dispatch_in_transaction(&d, action, body, tier)?;
                 s.invalidate(account)?;

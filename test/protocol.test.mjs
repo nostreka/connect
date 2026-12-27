@@ -851,6 +851,28 @@ test("guidance has independent encrypted grants on the Tet endpoint", async t =>
   assert.ok(await openChannel(device, host, tet));
 });
 
+// A desktop with an older host grant could not unlock Fleet, because its upgraded grant was refused.
+test("a new host grant replaces the current one but not a withdrawn one", { timeout: 15000 }, async t => {
+  const srv = await start(t);
+  const { owner, operator, host, tet } = await enrolled(srv);
+  const grant = route => post(srv, "grant", owner.token, route.grant);
+  const device = await control(t, srv, owner);
+  const op = await control(t, srv, operator, ["host", "tet"]);
+  const old = await openChannel(device, op, host), contact = await openChannel(device, op, tet);
+  const next = makeGrant(operator.id, owner.id, "host");
+  assert.equal((await grant(next)).status, 204);
+  for (const ep of [device, op]) assert.equal((await ep.event("closed")).channel, old);
+  op.send({ type: "lease", channels: [old, contact], challenge: "check" });
+  assert.deepEqual((await op.event("lease")).channels, [contact]);
+  assert.ok(await openChannel(device, op, next));
+  const hosts = async () => (await post(srv, "status", owner.token)).json.routes.filter(r => r.service === "host");
+  assert.deepEqual((await hosts()).map(r => r.id), [next.id]);
+  assert.equal((await post(srv, "revoke", owner.token, { id: host.id })).status, 404);
+  assert.equal((await post(srv, "revoke", owner.token, { id: next.id })).status, 204);
+  assert.equal((await grant(makeGrant(operator.id, owner.id, "host"))).status, 409);
+  assert.deepEqual((await hosts()).map(r => [r.id, r.pending]), [[next.id, true]]);
+});
+
 // Catches stale authorizations, leaked service notifications and unintended
 // disconnection of unrelated channels on a shared endpoint.
 test("v2 pairs on demand, scopes hints, leases and revocation, and introduces a waiting v1 peer", { timeout: 15000 }, async t => {
