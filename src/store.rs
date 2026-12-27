@@ -1152,6 +1152,20 @@ impl Store {
             "browser" => self.run_tx(in_tx, |this| this.browser(&ctx, account, body, tier)),
             "grant" => {
                 self.run_tx(in_tx, |this| {
+                    // A desktop upgrades its sealed host grant in one step, without losing access.
+                    // A withdrawn grant still waits for its host.
+                    if body["service"] == "host" {
+                        this.db
+                            .prepare_cached(
+                                "DELETE FROM routes WHERE host=?1 AND device=?2 AND service='host' \
+                                 AND issuer=?3 AND pending=0",
+                            )?
+                            .execute(params![
+                                body["host"].as_str(),
+                                body["device"].as_str(),
+                                ctx.id
+                            ])?;
+                    }
                     this.add_route_inner(&ctx, account, body, tier.guidance_routes, None)
                 })?;
                 Ok(Value::Null)
