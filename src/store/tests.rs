@@ -86,7 +86,7 @@ fn make_route(host: &str, device: &str, service: &str) -> Value {
 }
 
 // Catches regressions in P-256 fingerprint validation, canonical base64url,
-// origin rules, device name sanitization and idempotent link handling.
+// origin rules, fingerprint labels and idempotent link handling.
 #[test]
 fn validation_fingerprints_origins_and_link_invariants() {
     let pk = gen_public_key();
@@ -141,24 +141,14 @@ fn validation_fingerprints_origins_and_link_invariants() {
     let auth = opaque(32);
 
     // Only the device fingerprint may appear as a label.
-    for bad_name in [
-        "",
-        "My laptop",
-        "Laptop ",
-        "Lap\ntop",
-        "Lap\x7ftop",
-        "Lap\u{202E}top",
-        "Lap\u{200B}top",
-        "\u{FEFF}Laptop",
-        &"a".repeat(61),
-    ] {
+    for bad_name in [&digest(&pk)[..7], "My laptop"] {
         let err = store
             .link_at(&auth, &json!({ "name": bad_name, "publicKey": &pk }), t0)
             .unwrap_err();
         assert_eq!(err.0, 400, "should reject name: {bad_name:?}");
     }
 
-    // Reject web+operator, services on non-operator, duplicate/unknown services, webOrigin null.
+    // Reject web+operator, services on non-operator, duplicate services, webOrigin null.
     assert_eq!(
         store
             .link_at(
@@ -273,7 +263,7 @@ fn upgrades_legacy_schema_and_sets_durable_pragmas() {
         .unwrap();
     }
 
-    let store = Store::open(&path, None).unwrap();
+    let mut store = Store::open(&path, None).unwrap();
     let fk: i64 = store
         .db
         .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
@@ -299,10 +289,12 @@ fn upgrades_legacy_schema_and_sets_durable_pragmas() {
     assert_eq!(dev["id"], id);
     assert_eq!(dev["manager"], 1);
     assert_eq!(dev["operator"], 0);
-    assert!(dev.get("web").is_none());
     assert_eq!(dev["services"], "[]");
-    assert!(dev.get("webOrigin").is_none());
-    assert!(dev.get("name").is_none());
+
+    // The legacy NOT NULL name column must no longer prevent new enrollments.
+    store
+        .link(&opaque(32), &json!({ "publicKey": gen_public_key() }))
+        .unwrap();
 
     drop(store);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());

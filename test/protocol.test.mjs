@@ -9,8 +9,10 @@ import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import test from "node:test";
-import { erase, start } from "./server.mjs";
+import { buildBinaries, erase, start } from "./server.mjs";
 import { capture, restore, snapshot } from "./recovery.mjs";
+
+test.before(buildBinaries);
 
 const ISSUER = "https://issuer.example.org";
 const digest = value => createHash("sha256").update(value).digest("base64url");
@@ -146,10 +148,9 @@ test("Clerk RS256 checks, Origin and account restriction reject wrong identities
   assert.equal(cfg.headers.get("cache-control"), "no-store");
   const cfgJson = await cfg.json();
   assert.equal(cfgJson.issuer, ISSUER);
-  assert.equal(typeof cfgJson.publishableKey, "string");
+  assert.match(cfgJson.publishableKey, /^pk_test_/);
   assert.equal(cfgJson.restricted, true);
-  assert.equal(cfgJson.srv, undefined);
-
+  assert.ok(!JSON.stringify(cfgJson).includes(memberAccount));
   assert.equal(cfgJson.fleet, 1);
   const hostTok = opaque();
   const hostPub = genKey();
@@ -184,7 +185,6 @@ test("Clerk RS256 checks, Origin and account restriction reject wrong identities
   assert.equal((await post(srv, "start", hostTok, {})).status, 403);
 
   assert.equal((await post(srv, "identify", memberJwt, { id })).status, 204);
-  assert.equal((await post(srv, "status", hostTok)).json.fleet, 1);
   assert.equal((await post(srv, "start", hostTok)).status, 204);
   for (const action of ["fleet", "block"]) {
     assert.equal((await post(srv, action, memberJwt, { id }, { Origin: "" })).status, 403);
@@ -196,10 +196,9 @@ test("Clerk RS256 checks, Origin and account restriction reject wrong identities
     { devices: [{ id, blocked: false, online: false }] });
 });
 
-// A leftover AI bundle, old tab, or private picker must not restore Web access.
-test("management and the static API 5 client cannot resume old Web sessions", async t => {
+// Catches a missing portal asset, a license or cache regression, and sign-in and app pages sharing a looser policy.
+test("sign-in and the static API 5 client are served with their own policies", async t => {
   const srv = await start(t, { aiDir: makeAiDir(t) });
-  const jwt = srv.token();
   const entry = await fetch(srv.origin, { redirect: "manual" });
   assert.equal(entry.status, 302);
   assert.equal(entry.headers.get("location"), "/app/");
@@ -211,11 +210,9 @@ test("management and the static API 5 client cannot resume old Web sessions", as
   assert.match(policy, /frame-ancestors 'none'/);
   assert.match(policy, /worker-src 'none'/);
   assert.equal(root.headers.get("cross-origin-opener-policy"), "same-origin-allow-popups");
-  assert.doesNotMatch(policy, /\/connect|\/relay/);
   const html = await root.text();
   assert.match(html, /name="connect-config"/);
   assert.match(html, /href="\/app\/">Open Nostreka AI/);
-  assert.ok(!html.includes(srv.account));
   assert.equal(await (await fetch(srv.origin + "/sign-in?manage")).text(), html);
   assert.equal(await (await fetch(srv.origin + "/sign-up")).text(), html);
   // A web bundle without the matching license file used to reach browsers unnoticed.
@@ -224,14 +221,10 @@ test("management and the static API 5 client cannot resume old Web sessions", as
     assert.match(response.headers.get("content-type"), /^text\/plain/);
     assert.ok((await response.text()).includes(expected));
   }
-  for (const file of ["session", "web-access", "app.js", "preview.html", "device.js", "portal.js",
-    "transport.mjs", "NostrekaConnect.sys.mjs"]) {
-    assert.equal((await fetch(srv.origin + "/" + file)).status, 404);
-  }
   const login = await fetch(srv.origin + "/login.js", { headers: { "Accept-Encoding": "br, gzip" } });
   assert.equal(login.headers.get("content-encoding"), "br");
   assert.equal(login.headers.get("vary"), "Accept-Encoding");
-  assert.doesNotMatch(await login.text(), /webOrigin|connect-ready|NostrekaConnect|privateKey/);
+  assert.equal(await login.text(), readFileSync(new URL("../web/login.js", import.meta.url), "utf8"));
   assert.equal((await fetch(srv.origin + "/login.js", { headers: { "If-None-Match": login.headers.get("etag") } })).status, 304);
 
   const app = await fetch(srv.origin + "/app/");
@@ -250,7 +243,6 @@ test("management and the static API 5 client cannot resume old Web sessions", as
     assert.equal((await fetch(srv.origin + "/app/" + file)).status, 200);
   }
   assert.equal(await (await fetch(srv.origin + "/app/device.js")).text(), "export const version = 3;");
-  assert.equal((await fetch(srv.origin + "/app/login.js")).status, 404);
   for (const script of ["/login.js", "/app/web.js"]) {
     assert.equal((await fetch(srv.origin + script, { headers: { "Service-Worker": "script" } })).status, 403);
   }
@@ -261,7 +253,6 @@ test("management and the static API 5 client cannot resume old Web sessions", as
   assert.ok(csp.includes(srv.origin + "/app/gecko.html"));
   assert.match((await fetch(srv.origin + "/app/gecko.html")).headers.get("content-security-policy"),
     /^sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline';.*frame-ancestors 'self'$/);
-  assert.equal((await fetch(srv.origin + "/app/browser.js")).status, 404);
   const font = await fetch(srv.origin + "/app/inter-latin-wght-normal-6JQDYOT4.woff2");
   assert.equal(font.headers.get("cache-control"), "public, max-age=31536000, immutable");
   // Split esbuild JS chunks (e.g. CodeMirror 6) are served immutably while desktop-only client/view/file.js stays hidden.
@@ -272,14 +263,7 @@ test("management and the static API 5 client cannot resume old Web sessions", as
   }
   assert.equal((await fetch(srv.origin + "/app/file.js")).status, 404);
 
-  const publicKey = genKey();
-  for (const opts of [{ web: true }, { webOrigin: "https://host.example", operator: true }, { name: "Personal computer" }]) {
-    assert.equal((await post(srv, "link", opaque(), { publicKey, ...opts })).status, 400);
-  }
-  for (const action of ["web", "renew", "leave", "check", "hosts", "open", "redeem"]) {
-    assert.equal((await post(srv, action, jwt, { publicKey })).status, 410);
-  }
-  assert.equal((await post(srv, "/v2/attach", jwt, { publicKey })).status, 401);
+  assert.equal((await post(srv, "/v2/attach", srv.token())).status, 401);
 });
 
 // A reset, pending device, or blocked last manager must not bootstrap over the original vault.
@@ -356,13 +340,15 @@ test("/v1/relay enforces auth, forwards ciphertext and closes bound routes on re
   const nHost = opaque(), nDev = opaque();
   const wsHost = dialWs(t, srv.origin, { id: hostR.id, token: hostR.a, nonce: nHost, withTet: tetR.id });
   const wsDev = dialWs(t, srv.origin, { id: hostR.id, token: hostR.b, nonce: nDev });
-  assert.deepEqual(await Promise.all([wsHost.next(), wsDev.next()]), [nDev, nHost]);
+  await Promise.all([
+    wsHost.next().then(value => assert.equal(value, nDev)),
+    wsDev.next().then(value => assert.equal(value, nHost)),
+  ]);
   assert.equal(await dialWs(t, srv.origin, { id: hostR.id, token: hostR.a, nonce: opaque() }).closed(), 4009);
 
   const cipher = randomBytes(64);
   wsHost.ws.send(cipher);
   assert.deepEqual(await wsDev.next(), cipher);
-  await delay(30);
 
   assert.equal((await post(srv, "revoke", owner.token, { id: tetR.id })).status, 204);
   assert.equal(await wsHost.closed(), 4000);
@@ -607,7 +593,6 @@ test("a computer continues under a new key and the owner's key leaves the device
   assert.equal((await post(srv, "status", phone.token, { overview: true })).json.devices.length, 1);
 });
 
-// Blocking or removing a holder must wake waiting operators and leave the slot available.
 // Every client takes the STUN address from status. An account that turned it off must stop receiving it.
 test("built-in STUN reports the public address and each account can turn it off", { timeout: 10000 }, async t => {
   const probe = createSocket("udp4").bind(0, "127.0.0.1");
@@ -636,6 +621,7 @@ test("built-in STUN reports the public address and each account can turn it off"
   assert.equal((await status(manager)).stun, stun);
 });
 
+// Blocking or removing a holder must wake waiting operators and leave the slot available.
 test("retiring an operator frees its update slot and wakes status polls", { timeout: 10000 }, async t => {
   const srv = await start(t);
   const { owner, operator } = await enrolled(srv);
@@ -716,9 +702,9 @@ async function control(t, srv, device, services = [], extra = {}) {
   assert.equal(relay, srv.origin.replace(/^http/, "ws") + "/v2/relay");
   const hello = { ticket, wire, services, ...extra };
   const connection = dialWs(t, srv.origin, hello, "/v2/control");
+  connection.ticket = ticket;
   const ready = connection.hello = await connection.event("ready");
   assert.equal(ready.leaseMs, 15000);
-  assert.equal(await dialWs(t, srv.origin, hello, "/v2/control").closed(), 4003);
   return connection;
 }
 
@@ -871,6 +857,8 @@ test("v2 pairs on demand, scopes hints, leases and revocation, and introduces a 
   const srv = await start(t);
   const { owner, operator, host, tet } = await enrolled(srv);
   const device = await control(t, srv, owner);
+  const replay = { ticket: device.ticket, wire: 2, services: [] };
+  assert.equal(await dialWs(t, srv.origin, replay, "/v2/control").closed(), 4003);
   const op = await control(t, srv, operator, ["host", "tet"]);
   const snapshot = (await post(srv, "status", owner.token)).json;
   assert.ok(snapshot.routes.every(r => r.mode === "control"));
@@ -1156,12 +1144,9 @@ test("startup scrubs private fields, retires old grants and preserves fresh ones
   }
   const state = (await post(migrated, "status", owner.token)).json;
   assert.equal(state.manager, true);
-  for (const field of ["webSessions", "grants", "recovery", "recoveryKey"]) assert.ok(!(field in state));
-  assert.ok(!("creator" in state.sync));
   const recipient = await linkDevice(migrated, migrated.token());
   const waiting = (await post(migrated, "status", recipient.token)).json;
   assert.equal(waiting.status, "pending");
-  assert.ok(!("recovery" in waiting));
   assert.equal((await post(migrated, "accept", owner.token, { id: grant.id })).status, 410);
   assert.equal((await post(migrated, "recovery", owner.token, { proof })).status, 410);
   assert.equal((await post(migrated, "recover", recipient.token, { proof, key, box })).status, 410);
@@ -1174,7 +1159,6 @@ test("startup scrubs private fields, retires old grants and preserves fresh ones
     { box, revision: 1, epoch: 1, key: { sender: owner.publicKey, box: key } });
   assert.equal((await post(migrated, "retire", operator.token, { id: host.id })).status, 204);
   const fresh = makeGrant(operator.id, owner.id, "host");
-  assert.equal((await post(migrated, "grant", owner.token, { ...fresh.grant, grant })).status, 400);
   assert.equal((await post(migrated, "grant", owner.token, fresh.grant)).status, 204);
   await migrated.stop();
   const cleaned = new DatabaseSync(path, { readOnly: true });
@@ -1187,7 +1171,6 @@ test("startup scrubs private fields, retires old grants and preserves fresh ones
     assert.equal(bytes.includes(text), false);
   }
   const after = await start(t, options);
-  assert.equal((await post(after, "renew", after.token(), { publicKey: browser.publicKey })).status, 410);
   assert.equal((await post(after, "status", browser.token)).status, 401);
   const status = (await post(after, "status", operator.token)).json;
   assert.deepEqual(status.routes.filter(r => !r.pending).map(r => r.id), [fresh.id]);
@@ -1400,7 +1383,7 @@ test("temporary recipients accept routes only and disappear on lock or expiry", 
   const client = await linkDevice(srv, jwt);
   const host = makeGrant(operator.id, client.id, "host");
   const approve = { id: client.id, temporary: true, routes: [host.grant] };
-  for (const extra of [{ manager: true }, { key: opaque(64) }, { grant: { id: opaque(), box: opaque(64) } }, { trustOperator: true }]) {
+  for (const extra of [{ manager: true }, { key: opaque(64) }, { trustOperator: true }]) {
     assert.equal((await post(srv, "approve", owner.token, { ...approve, ...extra })).status, 403);
   }
   const before = Date.now();

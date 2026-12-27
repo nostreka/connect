@@ -30,6 +30,12 @@ function binary(mode) {
   return binaries.get(mode);
 }
 
+// A Cargo build can wait behind another command's lock. Do that outside the protocol timeouts.
+export function buildBinaries() {
+  binary("test");
+  binary("build");
+}
+
 export function erase({ origin, data }, subject) {
   return spawnSync(binary("build"), ["--delete-account"], {
     env: { CONNECT_ORIGIN: origin, CONNECT_DATA_DIR: data, CLERK_PUBLISHABLE_KEY: publishableKey },
@@ -40,7 +46,7 @@ export function erase({ origin, data }, subject) {
 export async function start(t, { data, aiDir, allowedAccount, audience, limits = {}, port = 0, removed = new Set() } = {}) {
   const temp = !data;
   data ??= mkdtempSync(join(tmpdir(), "connect-test-"));
-  const child = spawn(binary("test"), ["fixture", "--exact", "--nocapture"], {
+  const child = spawn(binary("test"), ["fixture", "--exact", "--ignored", "--nocapture"], {
     cwd: root,
     env: {
       CONNECT_TEST_JWKS: JSON.stringify(jwks),
