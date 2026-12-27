@@ -343,6 +343,7 @@ async fn main() -> io::Result<()> {
 // The separate test target listens only on loopback and exits with its parent.
 #[cfg(test)]
 #[tokio::test]
+#[ignore = "started by test/server.mjs"]
 async fn fixture() {
     if option("CONNECT_TEST_JWKS").is_none() {
         return;
