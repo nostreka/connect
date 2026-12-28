@@ -503,6 +503,9 @@ impl Store {
                 ))?;
             }
         }
+        if !db.column_exists(None, "vaults", "rekeyed")? {
+            db.execute_batch("ALTER TABLE vaults ADD COLUMN rekeyed INTEGER NOT NULL DEFAULT 0")?;
+        }
         db.execute_batch(
             "CREATE INDEX IF NOT EXISTS temporary ON devices(temporaryUntil)
             WHERE temporaryUntil IS NOT NULL;
@@ -920,13 +923,21 @@ impl Store {
                 .filter(|n| (0..=MAX_SAFE_INTEGER).contains(n))
                 .ok_or(Error(400))?,
         };
-        let count = fields.len() - usize::from(fields.contains_key("generation"));
+        let rekey = match fields.get("rekey") {
+            None => false,
+            Some(value) => {
+                ensure(value == true, 400)?;
+                true
+            }
+        };
+        let count =
+            fields.len() - usize::from(fields.contains_key("generation")) - usize::from(rekey);
         if let Some(previous) = fields.get("previous") {
             let hash = previous.as_str().ok_or(Error(400))?;
             ensure(count == 2, 400)?;
-            self.replace_vault(account, hash, Some(sealed), generation, generation)?;
+            self.replace_vault(account, hash, Some(sealed), generation, generation, rekey)?;
         } else {
-            ensure(count == 1, 400)?;
+            ensure(count == 1 && !rekey, 400)?;
             ensure(generation == 0, 409)?;
             self.db.execute(
                 "INSERT INTO vaults(account,box) VALUES(?,?)",

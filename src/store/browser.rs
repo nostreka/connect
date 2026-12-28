@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
 
+// The rest of the box is ciphertext. Clients derive its key from this salt.
+fn salt(sealed: &str) -> Result<[u8; 32]> {
+    URL_SAFE_NO_PAD
+        .decode(sealed)
+        .ok()
+        .and_then(|bytes| bytes.get(..32)?.try_into().ok())
+        .ok_or(Error(400))
+}
+
 impl Store {
     // Blocking or removing a peer is also a withdrawal. Fence any transaction
     // prepared before that device identity was removed, even if it pairs again.
@@ -27,6 +36,10 @@ impl Store {
 
     // Both vault writers compare the exact ciphertext just read. Only a
     // Browser transaction also advances the generation, even on reconciliation.
+    // After a passphrase change, a client that opened Fleet before it could
+    // still write under the old key, and no passphrase would open the result.
+    // Such a write carries the old salt. Until the first change a new salt is
+    // fine, because converting an older vault also picks one.
     pub(super) fn replace_vault(
         &self,
         account: &str,
@@ -34,20 +47,30 @@ impl Store {
         sealed: Option<&str>,
         generation: i64,
         next: i64,
+        rekey: bool,
     ) -> Result<()> {
         ensure(valid_id(previous), 400)?;
-        let old: String = self
+        let (old, rekeyed): (String, bool) = self
             .db
-            .query_row("SELECT box FROM vaults WHERE account=?", [account], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT box, rekeyed FROM vaults WHERE account=?",
+                [account],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?
             .ok_or(Error(409))?;
         ensure(digest(&old) == previous, 409)?;
+        if let Some(sealed) = sealed {
+            if rekey {
+                ensure(salt(sealed)? != salt(&old)?, 400)?;
+            } else if rekeyed {
+                ensure(salt(sealed)? == salt(&old)?, 409)?;
+            }
+        }
         let changed = self.db.execute(
-            "UPDATE vaults SET box=coalesce(?,box), browserGeneration=?
+            "UPDATE vaults SET box=coalesce(?,box), browserGeneration=?, rekeyed=(rekeyed OR ?)
              WHERE account=? AND box=? AND browserGeneration=?",
-            params![sealed, next, account, old, generation],
+            params![sealed, next, rekey, account, old, generation],
         )?;
         ensure(changed == 1, 409)
     }
@@ -79,7 +102,7 @@ impl Store {
         };
         ensure(fields.len() == 4 + usize::from(sealed.is_some()), 400)?;
         let next = generation + 1;
-        self.replace_vault(account, previous, sealed, generation, next)?;
+        self.replace_vault(account, previous, sealed, generation, next, false)?;
 
         // Leave the old id for the operator to retire. A new route for this
         // pair can coexist with that tombstone, never reuse the live channel.
