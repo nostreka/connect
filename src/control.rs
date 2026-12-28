@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Control endpoints own channels. A recipient that loses its connection keeps
 //! them for a while and takes them back with its secret. Everyone else starts over.
+use crate::guests::{self, Link};
 use crate::legacy::Pair;
-use crate::links::{self, Link};
 use crate::{
     digest,
     directory::{Reply, Room, State},
@@ -441,7 +441,7 @@ impl State {
         let room = self.room(&account)?;
         ensure(
             room.clients.len() < room.tier.control_clients
-                && room.clients.values().filter(|e| e.guest.is_some()).count() < links::GUESTS,
+                && room.clients.values().filter(|e| e.guest.is_some()).count() < guests::GUESTS,
             429,
         )?;
         let id = out.id;
@@ -986,7 +986,7 @@ impl Room {
                 .count()
                 >= self.tier.channels_per_device
             || !if client.guest.is_some() {
-                self.guest_opens.take(1, 4, links::GUESTS)
+                self.guest_opens.take(1, 4, guests::GUESTS)
             } else {
                 self.opens
                     .take(1, self.tier.opens_rate, self.tier.opens_burst)
