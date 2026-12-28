@@ -5,6 +5,7 @@ use crate::{
     clerk::Identity,
     control::{Channel, Endpoint, Tickets},
     error::{Error, Result, ensure},
+    guests::Links,
     legacy::Pair,
     now,
     quota::{self, Budget, Limits, Rate, Tier},
@@ -225,10 +226,15 @@ pub struct Room {
     status: watch::Sender<String>,
     operators: watch::Sender<String>,
     pub changes: watch::Sender<String>,
+    // Guests learn nothing about the account, so this feed never changes.
+    pub guests: watch::Sender<String>,
     pub clients: HashMap<u64, Endpoint>,
     pub channels: HashMap<u32, Channel>,
     pub legacy: HashMap<String, Pair>,
     pub budget: Arc<Budget>,
+    pub guest_budget: Arc<Budget>,
+    pub guest_opens: Rate,
+    pub guest_signals: Rate,
     pub tier: Tier,
     pub opens: Rate,
     pub signals: Rate,
@@ -248,10 +254,14 @@ impl Room {
             status: watch::channel(version()).0,
             operators: watch::channel(version()).0,
             changes: watch::channel(version()).0,
+            guests: watch::channel(String::new()).0,
             clients: HashMap::new(),
             channels: HashMap::new(),
             legacy: HashMap::new(),
             budget: Arc::new(Budget::new(account, tier)),
+            guest_budget: Arc::new(Budget::guests(account, tier)),
+            guest_opens: Rate::new(crate::guests::GUESTS),
+            guest_signals: Rate::new(tier.signals_burst),
             tier,
             last_seen: Instant::now(),
             opens: Rate::new(tier.opens_burst),
@@ -322,6 +332,7 @@ pub struct State {
     pub store: Store,
     pub rooms: HashMap<String, Room>,
     pub tickets: Tickets,
+    pub links: Links,
     pub busy: HashSet<String>,
     pub limits: Limits,
     pub instance: String,
@@ -394,6 +405,7 @@ impl State {
             limits,
             push: None,
             tickets: Tickets::default(),
+            links: Links::default(),
             rooms: HashMap::new(),
             busy: HashSet::new(),
             cleaned: Instant::now(),
@@ -432,6 +444,7 @@ impl State {
             }
             Ok(())
         });
+        self.expire_links();
         self.busy.retain(|account| {
             let Some(room) = self.rooms.get_mut(account) else {
                 return false;
@@ -461,8 +474,9 @@ impl State {
             }
             self.rooms.retain(|_, r| {
                 !r.idle()
-                    || Arc::strong_count(&r.budget) != 1
-                    || r.budget.release(&self.store.db).is_err()
+                    || [&r.budget, &r.guest_budget].into_iter().any(|budget| {
+                        Arc::strong_count(budget) != 1 || budget.release(&self.store.db).is_err()
+                    })
             });
         }
     }
@@ -502,6 +516,7 @@ impl State {
     pub fn release(&mut self) {
         for room in self.rooms.values() {
             let _ = room.budget.release(&self.store.db);
+            let _ = room.guest_budget.release(&self.store.db);
         }
     }
 

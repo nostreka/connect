@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Control endpoints own channels. A recipient that loses its connection keeps
 //! them for a while and takes them back with its secret. Everyone else starts over.
+use crate::guests::{self, Link};
 use crate::legacy::Pair;
 use crate::{
     digest,
@@ -47,11 +48,22 @@ pub struct Tickets {
     counts: HashMap<String, usize>,
 }
 
+// Guests must not use up the tickets of the account whose link they opened.
+fn payer(account: &str, device: &str) -> String {
+    let guests = if device.starts_with("guest/") {
+        "/guests"
+    } else {
+        ""
+    };
+    format!("{account}{guests}")
+}
+
 impl Tickets {
     fn issue(&mut self, account: &str, device: &str, kind: Kind, limit: usize) -> Result<String> {
         self.expire(now());
+        let payer = payer(account, device);
         ensure(self.expiry.len() < 32_768, 429)?;
-        let count = self.counts.entry(account.to_owned()).or_default();
+        let count = self.counts.entry(payer).or_default();
         ensure(*count < limit, 429)?;
         *count += 1;
         let token = random();
@@ -71,10 +83,11 @@ impl Tickets {
     }
     fn take(&mut self, key: &str) -> Option<Ticket> {
         let ticket = self.items.remove(key)?;
-        let count = self.counts.get_mut(&ticket.account).unwrap();
+        let payer = payer(&ticket.account, &ticket.device);
+        let count = self.counts.get_mut(&payer).unwrap();
         *count -= 1;
         if *count == 0 {
-            self.counts.remove(&ticket.account);
+            self.counts.remove(&payer);
         }
         Some(ticket)
     }
@@ -110,6 +123,10 @@ pub struct Endpoint {
     away: Option<i64>,
     // The next control socket brought its own relay socket along.
     moved: bool,
+    // What this operator serves to guests, by the digest of the link's token.
+    pub links: HashMap<String, Link>,
+    // Set for a person who came with a link: the digest of its token.
+    pub guest: Option<String>,
     // One of several tabs of a remembered web recipient. Tabs never replace
     // each other and may hold their own channels on the same grant.
     web: bool,
@@ -131,6 +148,7 @@ impl Endpoint {
             // Host management targets any operator running Seszat (`host` or `tet`).
             // Each channel still needs its own distinct route, proof and encrypted binding.
             "manage" => self.services.iter().any(|s| s == "host" || s == "tet"),
+            "share" => !self.links.is_empty(),
             // Presence includes older hosts so an open can report upgrade_required.
             "peer" => !self.requested_web && self.services.iter().any(|s| s == "host"),
             _ => self.services.iter().any(|s| s == service),
@@ -158,6 +176,7 @@ pub struct Channel {
     expires: i64,
     accepted: bool,
     limited_until: i64,
+    guest: bool,
 }
 
 impl Channel {
@@ -269,6 +288,10 @@ impl State {
                 .get_mut(&owner);
             endpoint.unwrap().moved = true;
             return self.join_relay(account, owner, out);
+        }
+        if first.get("link").is_some() {
+            ensure(!relay, 400)?;
+            return self.connect_guest(first, out);
         }
         let ticket = self
             .tickets
@@ -404,6 +427,8 @@ impl State {
                 secret: secret.clone(),
                 away: None,
                 moved: false,
+                links: HashMap::new(),
+                guest: None,
                 web,
             },
         );
@@ -416,6 +441,9 @@ impl State {
         if resumes && !hosting {
             ready["resume"] = json!(format!("{account}.{secret}"));
             ready["resumeMs"] = json!(AWAY_MS);
+        }
+        if hosting {
+            ready["links"] = json!(1);
         }
         self.offer_relay(first, &account, id, &mut ready);
         // Peers drop a connection that starts with anything else.
@@ -430,10 +458,95 @@ impl State {
         })
     }
 
+    // The token in the link is the whole credential. It opens one channel to the
+    // operator that announced it, and nothing of the account.
+    fn connect_guest(&mut self, first: &Value, out: Outbox) -> Result<Session> {
+        let auth = digest(string(first, "link")?);
+        let (_, account, _) = self.link(&auth).ok_or(Error(403))?;
+        let account = account.to_owned();
+        let stun = match &self.stun {
+            Some(stun) if !self.store.stun_off(&account)? => Some(stun.clone()),
+            _ => None,
+        };
+        let room = self.room(&account)?;
+        ensure(
+            room.clients.len() < room.tier.control_clients
+                && room.clients.values().filter(|e| e.guest.is_some()).count() < guests::GUESTS,
+            429,
+        )?;
+        let id = out.id;
+        let secret = random();
+        let resumes = first["resumes"] == 1;
+        room.clients.insert(
+            id,
+            Endpoint {
+                out: out.clone(),
+                device: format!("guest/{}", random()),
+                services: Vec::new(),
+                relay: None,
+                subscriptions: HashMap::new(),
+                watched: Vec::new(),
+                requested_web: true,
+                peer: false,
+                session_manage: false,
+                browser_sessions: false,
+                resumes,
+                secret: secret.clone(),
+                away: None,
+                moved: false,
+                links: HashMap::new(),
+                guest: Some(auth),
+                web: true,
+            },
+        );
+        let events = room.guests.subscribe();
+        let mut ready =
+            json!({"type":"ready","wire":2,"version":"","leaseMs":LEASE_MS,"maxFrame":65536});
+        if let Some(stun) = stun {
+            ready["stun"] = json!(stun);
+        }
+        if resumes {
+            ready["resume"] = json!(format!("{account}.{secret}"));
+            ready["resumeMs"] = json!(AWAY_MS);
+        }
+        self.offer_relay(first, &account, id, &mut ready);
+        out.event(ready);
+        self.busy.insert(account.clone());
+        Ok(Session::Control {
+            account,
+            owner: id,
+            events: Some(events),
+        })
+    }
+
+    fn guest_grant(&self, room: &str, id: u64, route: &str, token: &str) -> Result<Grant> {
+        let auth = digest(token);
+        let (link, account, owner) = self.link(&auth).ok_or(Error(403))?;
+        let clients = &self.rooms[room].clients;
+        let ep = &clients[&id];
+        let side = if id == owner { "host" } else { "device" };
+        ensure(
+            link.id == route
+                && account == room
+                && (side == "host" || ep.guest.as_ref() == Some(&auth)),
+            403,
+        )?;
+        Ok(Grant {
+            session_manage: false,
+            browser_session: false,
+            account: room.to_owned(),
+            host: clients[&owner].device.clone(),
+            device: ep.device.clone(),
+            service: "share".to_owned(),
+            side,
+            expires: link.expires,
+        })
+    }
+
     fn join_relay(&mut self, account: String, owner: u64, out: Outbox) -> Result<Session> {
         let room = self.rooms.get_mut(&account).ok_or(Error(410))?;
         room.leave_relay(owner);
-        let port = Port::new(out, room.budget.clone());
+        let port = Port::new(out);
         room.clients.get_mut(&owner).ok_or(Error(410))?.relay = Some(port.clone());
         port.out.event(json!({"type":"ready"}));
         for (id, c) in &room.channels {
@@ -483,13 +596,14 @@ impl State {
     fn resume(&mut self, first: &Value, out: Outbox) -> Result<Session> {
         let (account, id) = self.away(first)?;
         // Nothing may fail once the endpoint has moved, or no socket would own it.
-        let device = &self.rooms[&account].clients[&id].device;
-        let operator =
-            self.store
-                .db
-                .query_row("SELECT operator FROM devices WHERE id=?", [device], |r| {
-                    r.get(0)
-                })?;
+        let endpoint = &self.rooms[&account].clients[&id];
+        let guest = endpoint.guest.is_some();
+        let operator = !guest
+            && self.store.db.query_row(
+                "SELECT operator FROM devices WHERE id=?",
+                [&endpoint.device],
+                |r| r.get(0),
+            )?;
         let room = self.rooms.get_mut(&account).unwrap();
         let endpoint = room.clients.get_mut(&id).unwrap();
         // The new relay socket can arrive first. One from before the loss is gone.
@@ -505,7 +619,13 @@ impl State {
             .filter(|(_, c)| c.device == id)
             .map(|(&key, _)| key)
             .collect::<Vec<_>>();
-        let events = self.rooms[&account].directory(operator).subscribe();
+        let room = &self.rooms[&account];
+        let feed = if guest {
+            &room.guests
+        } else {
+            room.directory(operator)
+        };
+        let events = feed.subscribe();
         let mut ready = json!({"type":"ready","wire":2,"version":*events.borrow(),"channels":channels,
             "leaseMs":LEASE_MS,"maxFrame":65536,"resumeMs":AWAY_MS});
         let room = &self.rooms[&account];
@@ -557,8 +677,14 @@ impl State {
         let kind = string(v, "type")?;
         if kind == "signal" {
             let room = self.rooms.get_mut(account).ok_or(Error(410))?;
+            let guest = room.clients.get(&id).is_some_and(|ep| ep.guest.is_some());
+            let signals = if guest {
+                &mut room.guest_signals
+            } else {
+                &mut room.signals
+            };
             ensure(
-                room.signals.take(
+                signals.take(
                     string(v, "data")?.len() + 64,
                     room.tier.signals_rate,
                     room.tier.signals_burst,
@@ -569,6 +695,7 @@ impl State {
         let room = self.rooms.get(account).ok_or(Error(410))?;
         let ep = room.clients.get(&id).ok_or(Error(410))?;
         ensure(ep.out.open() && ep.out.id == socket, 410)?;
+        ensure(ep.may(kind), 403)?;
         match kind {
             "ticket" => {
                 let token =
@@ -601,6 +728,10 @@ impl State {
                 let room = self.rooms.get_mut(account).unwrap();
                 room.clients.get_mut(&id).unwrap().subscriptions = subscriptions;
                 room.update_watches();
+            }
+            "links" => {
+                ensure(!ep.services.is_empty(), 403)?;
+                self.announce(account, id, v)?;
             }
             "hint" => {
                 let service = string(v, "service")?;
@@ -642,7 +773,14 @@ impl State {
                     );
                     return Ok(());
                 }
-                let grant = match self.authorize(route, token, None) {
+                let guest = ep.guest.is_some()
+                    || kind == "accept" && room.channels.get(&channel(v)?).is_some_and(|c| c.guest);
+                let grant = if guest {
+                    self.guest_grant(account, id, route, token)
+                } else {
+                    self.authorize(route, token, None)
+                };
+                let grant = match grant {
                     Err(Error(403)) if kind == "open" => {
                         ep.out.event(
                             json!({"type":"refused","id":route,"request":nonce,"reason":"revoked"}),
@@ -877,14 +1015,17 @@ impl Room {
                 .filter(|c| self.clients[&c.device].device == client.device)
                 .count()
                 >= self.tier.channels_per_device
-            || !self
-                .opens
-                .take(1, self.tier.opens_rate, self.tier.opens_burst)
+            || !if client.guest.is_some() {
+                self.guest_opens.take(1, 4, guests::GUESTS)
+            } else {
+                self.opens
+                    .take(1, self.tier.opens_rate, self.tier.opens_burst)
+            }
         {
             return refuse("overloaded");
         }
         let key = self.next_channel;
-        if !background {
+        if !background && client.guest.is_none() {
             store.record_use(&client.device)?;
         }
         self.next_channel = key.checked_add(1).ok_or(Error(503))?;
@@ -899,6 +1040,7 @@ impl Room {
                 expires: g.expires,
                 accepted: false,
                 limited_until: 0,
+                guest: client.guest.is_some(),
             },
         );
         client
@@ -919,7 +1061,7 @@ impl Room {
                 && c.host == id
                 && c.route == route
                 && self.clients[&id].serves(&g.host, &g.service)
-                && self.clients[&c.device].device == g.device
+                && (c.guest || self.clients[&c.device].device == g.device)
                 && !c.accepted
                 && nonce != c.nonce,
             403,
@@ -949,10 +1091,15 @@ impl Room {
         let a = &self.clients[&c.host];
         let b = &self.clients[&c.device];
         if let (Some(left), Some(right)) = (&a.relay, &b.relay) {
-            if !left.bind(key, right, c.lease.clone()) {
+            let budget = if c.guest {
+                &self.guest_budget
+            } else {
+                &self.budget
+            };
+            if !left.bind(key, right, c.lease.clone(), budget) {
                 return;
             }
-            right.bind(key, left, c.lease.clone());
+            right.bind(key, left, c.lease.clone(), budget);
             for ep in [a, b] {
                 ep.out.event(json!({"type":"relayed","channel":key}));
             }
@@ -1116,7 +1263,7 @@ impl Room {
     pub fn recipients(&self) -> impl Iterator<Item = &str> {
         self.clients
             .values()
-            .filter(|ep| ep.services.is_empty() && ep.out.open())
+            .filter(|ep| ep.services.is_empty() && ep.guest.is_none() && ep.out.open())
             .map(|ep| ep.device.as_str())
     }
 
@@ -1141,7 +1288,8 @@ impl Room {
 
     pub fn reconcile(&mut self, store: &Store) -> Result<()> {
         let mut lost = Vec::new();
-        for (&id, ep) in &self.clients {
+        // Links are not in the directory. `expire_links` ends their visits.
+        for (&id, ep) in self.clients.iter().filter(|(_, ep)| ep.guest.is_none()) {
             if !store.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND expires IS NULL AND blocked=0)",
                 [&ep.device],
@@ -1158,7 +1306,12 @@ impl Room {
         let routes = self
             .legacy
             .keys()
-            .chain(self.channels.values().map(|c| &c.route))
+            .chain(
+                self.channels
+                    .values()
+                    .filter(|c| !c.guest)
+                    .map(|c| &c.route),
+            )
             .chain(self.clients.values().flat_map(|ep| ep.subscriptions.keys()))
             .collect::<HashSet<_>>();
         for route in routes {

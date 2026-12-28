@@ -4,6 +4,7 @@ mod clerk;
 mod control;
 mod directory;
 mod error;
+mod guests;
 mod http;
 mod legacy;
 mod links;

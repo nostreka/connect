@@ -60,6 +60,16 @@ Each manager seals its relay credential and the chosen peer identity to its own 
 
 A manager reads its account’s consents in `people` from `POST /v1/status`. The row a manager issued also carries its own sealed `box`, so an unlocked owner can recognize the contact by its private name. `other` is `null` until the other owner consents.
 
+## Links for people without an account
+
+An operator can serve a file or an upload folder to anyone who has its link. Its `ready` message on `/v2/control` carries `links: 1` when the server supports this. The operator then sends `{type: "links", links: [{id, auth, expires}]}` with up to 256 entries. `id` is a random 43-character ID, `auth` is the digest of the token in the link and `expires` is in Unix milliseconds. Each list replaces the previous one. Connect keeps it in memory for as long as that control socket is open and stores nothing. The operator owns the deadlines and withdrawals, and announces its list again after reconnecting.
+
+A guest opens `/v2/control` with `{wire: 2, link: <token>}` instead of a ticket. The optional `resumes` and `relay` fields work as for other recipients. The guest can then open one route, the `id` of that link with the same token, to the operator that announced it. Both ends use `share` as the service and derive the channel keys from a secret that Connect never receives. A guest cannot list devices, subscribe to hints or reach any other route. Its `ready` message says nothing about the account except the STUN address, when the account allows direct connections. A guest connected directly can learn the operator's network address, and the operator the guest's.
+
+A link that is missing from the next list, has expired or has lost its operator closes its guests with `4003`. An unknown token gets the same code, so a guest cannot tell these cases apart. Up to 32 guests per account can be connected at once. They have their own limits for opening channels, signaling and tickets, and can use at most half of the account's daily relay allowance.
+
+The page for guests is served at `/link` when the web package contains it. Keep the secret in the URL fragment, which browsers do not send to the server.
+
 ## Upgrade from 0.2.2
 
 Keep the existing origin, issuer and data directory. Update the host and Tet operators before enabling the matching API 5 website. Connect adds an expiry field for temporary editing permissions. Fleet vaults, paired devices, existing grants and encrypted sync data remain in place.

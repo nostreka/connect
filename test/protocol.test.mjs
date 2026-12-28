@@ -89,6 +89,8 @@ function makeAiDir(t) {
     ["web/page/web.css", "body{}"],
     ["web/page/bridge.js", "export {};"],
     ["web/page/portal.js", "export {};"],
+    ["web/page/link.html", "<!doctype html><p>link</p>"],
+    ["client/view/link.js", "export {};"],
     ["web/page/index.html", '<!doctype html><head><meta name="connect-api" content="5"></head><body>Opening the host…</body>'],
     ["shared/transport.mjs", "export {};"],
     ["overlay/src/zen/urlbar/NostrekaConnect.sys.mjs", "export {};"],
@@ -239,7 +241,7 @@ test("sign-in and the static API 5 client are served with their own policies", a
   assert.match(csp, /worker-src 'none'/);
   assert.doesNotMatch(csp, /unsafe|clerk|issuer|v1\/relay/i);
   for (const file of ["app.js", "ui.js", "integration.js", "view.css", "web.js", "web.css", "exchange.js", "bridge.js",
-    "portal.js", "profile.js", "connect.mjs", "transport.mjs", "channel.mjs", "control.mjs", "tet-small.svg", "nostreka.svg"]) {
+    "portal.js", "profile.js", "connect.mjs", "transport.mjs", "channel.mjs", "control.mjs", "tet-small.svg", "nostreka.svg", "link.js"]) {
     assert.equal((await fetch(srv.origin + "/app/" + file)).status, 200);
   }
   assert.equal(await (await fetch(srv.origin + "/app/device.js")).text(), "export const version = 3;");
@@ -262,6 +264,10 @@ test("sign-in and the static API 5 client are served with their own policies", a
     assert.equal(res.headers.get("cache-control"), "public, max-age=31536000, immutable");
   }
   assert.equal((await fetch(srv.origin + "/app/file.js")).status, 404);
+  const link = await fetch(srv.origin + "/link");
+  assert.equal(await link.text(), "<!doctype html><p>link</p>");
+  assert.equal(link.headers.get("content-security-policy"), csp);
+  assert.equal(link.headers.get("referrer-policy"), "no-referrer");
 
   assert.equal((await post(srv, "/v2/attach", srv.token())).status, 401);
 });
@@ -727,6 +733,130 @@ async function relay(t, srv, endpoint) {
   await data.event("ready");
   return data;
 }
+
+const visit = async (t, srv, token, extra = {}) => {
+  const guest = dialWs(t, srv.origin, { wire: 2, link: token, relay: 1, ...extra }, "/v2/control");
+  guest.hello = await guest.event("ready");
+  return guest;
+};
+const announce = (operator, ...links) => operator.send({ type: "links",
+  links: links.map(({ id, b, expires }) => ({ id, auth: digest(b), expires })) });
+const settled = async endpoint => {
+  endpoint.send({ type: "lease", channels: [], challenge: "settled" });
+  await endpoint.event("lease");
+};
+function guestLink(expires = Date.now() + 60_000) {
+  const token = opaque();
+  return { id: opaque(), a: token, b: token, expires };
+}
+
+// A link must open one channel for a stranger, learn nothing about the account and end with its withdrawal.
+test("a link lets people without an account reach only its operator until it ends", { timeout: 20000 }, async t => {
+  const srv = await start(t);
+  const { owner, operator, host } = await enrolled(srv);
+  const op = await control(t, srv, operator, ["host"], { resumes: 1 });
+  assert.equal(op.hello.links, 1);
+  const to = await relay(t, srv, op);
+  const link = guestLink(), other = guestLink(), short = guestLink(Date.now() + 2500);
+  const refused = token => dialWs(t, srv.origin, { wire: 2, link: token }, "/v2/control").closed();
+  assert.equal(await refused(link.b), 4003);
+  announce(op, link, other, short);
+  await settled(op);
+  assert.equal(await refused(link.id), 4003);
+  assert.equal(await refused(digest(link.b)), 4003);
+
+  const guests = await Promise.all([visit(t, srv, link.b, { resumes: 1 }), visit(t, srv, link.b)]);
+  assert.deepEqual(Object.keys(guests[1].hello).sort(), ["leaseMs", "maxFrame", "relayTicket", "type", "version", "wire"]);
+  assert.equal(guests[1].hello.version, "");
+  const channels = [];
+  for (const guest of guests) channels.push(await openChannel(guest, op, link));
+  assert.notEqual(channels[0], channels[1]);
+  const from = dialWs(t, srv.origin, { ticket: guests[0].hello.relayTicket, wire: 2 }, "/v2/relay");
+  await from.event("ready");
+  await guests[0].event("relayed");
+  const packet = randomBytes(256);
+  packet.writeUInt32BE(channels[0]);
+  packet[4] = 1;
+  from.ws.send(packet);
+  assert.deepEqual(await to.next(), packet);
+  to.ws.send(packet);
+  assert.deepEqual(await from.next(), packet);
+
+  // A dropped connection comes back, as for a paired device.
+  guests[0].ws.close(4001);
+  await guests[0].closed();
+  const back = dialWs(t, srv.origin, { wire: 2, resume: guests[0].hello.resume }, "/v2/control");
+  assert.deepEqual((await back.event("ready")).channels, [channels[0]]);
+
+  // Another link, a paired route and the operator's own messages stay out of reach.
+  for (const message of [
+    { type: "open", id: other.id, token: other.b, nonce: opaque(), wire: 2 },
+    { type: "open", id: host.id, token: host.b, nonce: opaque(), wire: 2 },
+  ]) {
+    const guest = await visit(t, srv, link.b);
+    guest.send(message);
+    assert.equal((await guest.event("refused")).reason, "revoked");
+  }
+  for (const message of [{ type: "subscribe", ids: [host.id] }, { type: "links", links: [] }, { type: "hint", service: "host" }]) {
+    const guest = await visit(t, srv, link.b);
+    guest.send(message);
+    assert.equal(await guest.closed(), 4003);
+  }
+  const device = await control(t, srv, owner);
+  device.send({ type: "links", links: [] });
+  assert.equal(await device.closed(), 4003);
+
+  // The deadline and a shorter list both end an open visit. The other link goes on.
+  const late = await visit(t, srv, short.b), kept = await visit(t, srv, other.b);
+  assert.equal(await late.closed(), 4003);
+  assert.equal(await refused(short.b), 4003);
+  announce(op, other);
+  assert.deepEqual(await Promise.all([back.closed(), guests[1].closed()]), [4003, 4003]);
+  assert.equal(await refused(link.b), 4003);
+  op.ws.close(1000);
+  assert.equal(await kept.closed(), 4003);
+  assert.equal(await refused(other.b), 4003);
+});
+
+// A link passed around must not use up the owner's own access.
+test("guests are limited in number and to half of the relay allowance", { timeout: 20000 }, async t => {
+  const srv = await start(t, { limits: { CONNECT_RELAY_MIB: "2" } });
+  const { owner, operator, host } = await enrolled(srv);
+  const op = await control(t, srv, operator, ["host"]);
+  const to = await relay(t, srv, op);
+  const link = guestLink();
+  announce(op, link);
+  await settled(op);
+  const device = await control(t, srv, owner);
+  const own = await openChannel(device, op, host);
+  const guest = await visit(t, srv, link.b);
+  const channel = await openChannel(guest, op, link);
+  const mine = await relay(t, srv, device);
+  await Promise.all([device.event("relayed"), op.event("relayed")]);
+  const theirs = dialWs(t, srv.origin, { ticket: guest.hello.relayTicket, wire: 2 }, "/v2/relay");
+  await theirs.event("ready");
+  await Promise.all([guest.event("relayed"), op.event("relayed")]);
+  const packet = (id, size = 65536) => {
+    const bytes = randomBytes(size);
+    bytes.writeUInt32BE(id);
+    bytes[4] = 1;
+    return bytes;
+  };
+  for (let i = 0; i < 16; i++) {
+    theirs.ws.send(packet(channel));
+    await to.next();
+  }
+  theirs.ws.send(packet(channel));
+  await guest.event("relay_limited");
+  const next = packet(own);
+  mine.ws.send(next);
+  assert.ok(next.equals(await to.next()));
+
+  const more = await Promise.all(Array.from({ length: 31 }, () => visit(t, srv, link.b)));
+  assert.equal(more.length, 31);
+  assert.equal(await dialWs(t, srv.origin, { wire: 2, link: link.b }, "/v2/control").closed(), 4008);
+  await control(t, srv, owner);
+});
 
 // A server restart must reach both sockets before exit, even when control cleanup closes its relay.
 test("shutdown announces service restart on control and relay", { timeout: 10000 }, async t => {

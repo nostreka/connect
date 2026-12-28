@@ -218,7 +218,8 @@ impl Assets {
             }
             // The Browser viewer. Packages from before web sessions could open
             // Browser tabs do not contain it.
-            for file in ["gecko.html", "browser.js"] {
+            // Their page for people who come with a link is optional too.
+            for file in ["gecko.html", "browser.js", "link.js"] {
                 if root.join("client/view").join(file).exists() {
                     add("client/view", file)?;
                 }
@@ -246,6 +247,9 @@ impl Assets {
             }
             for file in ["transport.mjs", "control.mjs", "channel.mjs"] {
                 add("shared", file)?;
+            }
+            if let Ok(page) = fs::read(root.join("web/page/link.html")) {
+                files.insert("/link".into(), Asset::new("link.html", page, true));
             }
             let module = fs::read(root.join("overlay/src/zen/urlbar/NostrekaConnect.sys.mjs"))?;
             files.insert(
