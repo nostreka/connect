@@ -19,7 +19,7 @@ fn gen_public_key() -> String {
     loop {
         let raw: [u8; 32] = rand::random();
         if let Ok(sk) = SecretKey::from_slice(&raw) {
-            let point = sk.public_key().to_encoded_point(false);
+            let point = sk.public_key().to_sec1_point(false);
             return URL_SAFE_NO_PAD.encode(point.as_bytes());
         }
     }
@@ -1617,5 +1617,168 @@ fn push_tokens_follow_devices_and_live_routes() -> Result<()> {
     store.unregister_push(&store.device(&owner.auth)?)?;
     assert_eq!(held(&store, &owner)?, 0);
     register(&mut store, &stranger, body)?;
+    Ok(())
+}
+
+fn gen_keypair() -> (p256::ecdsa::SigningKey, String) {
+    loop {
+        let raw: [u8; 32] = rand::random();
+        if let Ok(sk) = SecretKey::from_slice(&raw) {
+            let public_key =
+                URL_SAFE_NO_PAD.encode(sk.public_key().to_sec1_point(false).as_bytes());
+            return (p256::ecdsa::SigningKey::from(sk), public_key);
+        }
+    }
+}
+
+fn sign_owner_block(
+    signing_key: &p256::ecdsa::SigningKey,
+    public_key: &str,
+    instance: &str,
+    owner: &str,
+    target: &str,
+) -> Value {
+    use p256::ecdsa::signature::Signer;
+    let payload = serde_json::to_vec(&["nostreka/owner-block/1", instance, owner, target]).unwrap();
+    let sig: Signature = signing_key.sign(&payload);
+    json!({
+        "instance": instance,
+        "owner": owner,
+        "target": target,
+        "publicKey": public_key,
+        "signature": URL_SAFE_NO_PAD.encode(sig.to_bytes()),
+    })
+}
+
+#[test]
+fn verify_owner_block_checks_format_fingerprint_and_signature() -> Result<()> {
+    use p256::ecdsa::signature::Signer;
+    let (sk, pk) = gen_keypair();
+    let owner = device_id(&pk)?;
+    let instance = opaque(32);
+    let target = opaque(32);
+
+    // Valid signature verifies, including both low-S and high-S raw r||s signatures (WebCrypto does not normalize s).
+    let payload = serde_json::to_vec(&["nostreka/owner-block/1", &instance, &owner, &target])?;
+    let sig: Signature = sk.sign(&payload);
+    let low_s = sig.normalize_s();
+    let (r, s) = low_s.split_scalars();
+    let high_s = Signature::from_scalars(*r, -*s).unwrap();
+    for variant in [low_s, high_s] {
+        let body = json!({
+            "instance": instance,
+            "owner": owner,
+            "target": target,
+            "publicKey": pk,
+            "signature": URL_SAFE_NO_PAD.encode(variant.to_bytes()),
+        });
+        let verified = verify_owner_block(&body)?;
+        assert_eq!(verified.owner, owner);
+        assert_eq!(verified.target, target);
+    }
+
+    // Extra field, missing field, invalid IDs, fingerprint mismatch, malformed signature -> 400.
+    let valid = sign_owner_block(&sk, &pk, &instance, &owner, &target);
+    let mut extra = valid.clone();
+    extra["extra"] = json!(true);
+    assert_eq!(verify_owner_block(&extra).unwrap_err().0, 400);
+
+    let mut missing = valid.clone();
+    missing.as_object_mut().unwrap().remove("target");
+    assert_eq!(verify_owner_block(&missing).unwrap_err().0, 400);
+
+    let mut wrong_owner = valid.clone();
+    wrong_owner["owner"] = json!(opaque(32));
+    assert_eq!(verify_owner_block(&wrong_owner).unwrap_err().0, 400);
+
+    let mut bad_sig_len = valid.clone();
+    bad_sig_len["signature"] = json!(opaque(32));
+    assert_eq!(verify_owner_block(&bad_sig_len).unwrap_err().0, 400);
+
+    // Tampered target or wrong signing key -> 401.
+    let mut tampered = valid.clone();
+    tampered["target"] = json!(opaque(32));
+    assert_eq!(verify_owner_block(&tampered).unwrap_err().0, 401);
+
+    let (other_sk, _) = gen_keypair();
+    let wrong_key = sign_owner_block(&other_sk, &pk, &instance, &owner, &target);
+    assert_eq!(verify_owner_block(&wrong_key).unwrap_err().0, 401);
+    Ok(())
+}
+
+#[test]
+fn owner_block_account_requires_active_vaulted_manager() -> Result<()> {
+    let db_path = temp_db_path("owner-block");
+    let mut store = Store::open(&db_path, None)?;
+    let t = now();
+    let owner_pk = gen_public_key();
+    let owner = link_identified(&mut store, "one", json!({ "publicKey": owner_pk }), t);
+    // Pending owner is rejected.
+    assert_eq!(
+        store
+            .owner_block_account(&owner.id, &owner_pk)
+            .unwrap_err()
+            .0,
+        401
+    );
+    call(&mut store, &owner, "start", json!({}))?;
+    // Active but non-vaulted manager is rejected.
+    assert_eq!(
+        store
+            .owner_block_account(&owner.id, &owner_pk)
+            .unwrap_err()
+            .0,
+        403
+    );
+
+    // Adopt moves owner key into vault (vaulted=1) and promotes a non-manager replacement.
+    let comp_pk = gen_public_key();
+    let computer = link_identified(&mut store, "one", json!({ "publicKey": comp_pk }), t);
+    call(
+        &mut store,
+        &owner,
+        "adopt",
+        json!({ "id": computer.id, "routes": [] }),
+    )?;
+    assert_eq!(
+        store.owner_block_account(&owner.id, &owner_pk)?,
+        digest("one")
+    );
+    // Stored publicKey mismatch is rejected.
+    assert_eq!(
+        store
+            .owner_block_account(&owner.id, &comp_pk)
+            .unwrap_err()
+            .0,
+        401
+    );
+    // Non-manager active device is rejected.
+    assert_eq!(
+        store
+            .owner_block_account(&computer.id, &comp_pk)
+            .unwrap_err()
+            .0,
+        403
+    );
+    // Blocked device is rejected.
+    store.block(&digest("one"), &computer.id)?;
+    assert_eq!(
+        store
+            .owner_block_account(&computer.id, &comp_pk)
+            .unwrap_err()
+            .0,
+        401
+    );
+
+    // Account restriction (CONNECT_ALLOWED_ACCOUNT_ID) is enforced.
+    let restricted = Store::open(&db_path, Some(digest("other")))?;
+    assert_eq!(
+        restricted
+            .owner_block_account(&owner.id, &owner_pk)
+            .unwrap_err()
+            .0,
+        403
+    );
+    let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
     Ok(())
 }
