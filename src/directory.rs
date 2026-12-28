@@ -275,11 +275,7 @@ impl Room {
     // Sidebar edits wake its readers. Operators, web tabs and phones never receive the
     // sidebar and only need the directory, presence and grants.
     pub fn directory(&self, quiet: bool) -> &watch::Sender<String> {
-        if quiet {
-            &self.operators
-        } else {
-            &self.status
-        }
+        if quiet { &self.operators } else { &self.status }
     }
 
     pub fn bump(&mut self) {
@@ -648,8 +644,19 @@ impl State {
             result["version"] = json!(*room.directory(quiet(d)).borrow());
             // Polling every few seconds and after every sidebar edit, a client mostly gets a list
             // that it already has. The token also names what it asked for, which selects the rows.
-            let asked = ["overview", "sessionManage", "contactOnly", "browserSessions"]
-                .map(|name| if body[name] == true || body[name] == 1 { '1' } else { '0' });
+            let asked = [
+                "overview",
+                "sessionManage",
+                "contactOnly",
+                "browserSessions",
+            ]
+            .map(|name| {
+                if body[name] == true || body[name] == 1 {
+                    '1'
+                } else {
+                    '0'
+                }
+            });
             let directory = format!(
                 "{}.{}",
                 *room.operators.borrow(),
