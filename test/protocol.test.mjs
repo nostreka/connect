@@ -550,6 +550,24 @@ test("update status reports live holder presence and failure reporters without e
   assert.deepEqual((await post(srv, "status", peer.token)).json.updates, { busy: false, failedBuilds: [] });
 });
 
+// Agents run on hosts. A copy of the vault there would let them guess the passphrase offline.
+test("a host can neither read nor write the vault", async t => {
+  const srv = await start(t);
+  const { owner, operator } = await enrolled(srv);
+  const box = opaque(128);
+  assert.equal((await post(srv, "vault", owner.token, { box })).status, 204);
+  const waiting = await linkDevice(srv, srv.token(), { operator: true, services: ["host"] });
+  for (const host of [operator, waiting]) {
+    for (const body of [{}, { box: opaque(128) }, { box: opaque(128), previous: digest(box) }]) {
+      const reply = await post(srv, "vault", host.token, body);
+      assert.equal(reply.status, 403);
+      assert.ok(!reply.body.includes(box));
+    }
+  }
+  const pending = await linkDevice(srv, srv.token());
+  for (const { token } of [owner, pending]) assert.deepEqual((await post(srv, "vault", token)).json, { box });
+});
+
 // The first computer must be able to leave the owner's key in the vault. Its replacement sees the whole
 // account but nobody's sealed grants, and nobody can block the owner's key by mistake.
 test("a computer continues under a new key and the owner's key leaves the device list", async t => {
