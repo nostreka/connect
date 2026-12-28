@@ -84,6 +84,8 @@ Keep the existing origin, issuer and data directory. Update the host and Tet ope
 
 ## Limits for a public installation
 
+A `status` answer carries `directory`, a token for its `devices`, `routes`, `contactOnly` and `people` and for the options that selected them. Send it back with the next `status`. If none of it changed, Connect leaves these fields out and adds `unchanged: 1`. `lastUsed` alone does not count as a change, so leave the token out to read it. A sidebar edit changes the `version` of its readers only. Operators, web tabs and phones keep sleeping.
+
 The server accepts up to 1 KiB of JSON for `read`, `status`, `updates`, `fleet` and `block`. A new long poll gets `429` if its account already has 256 subscriptions across control sockets and long polls. The installation accepts up to 16,384 sleeping polls.
 
 The following settings are integer MiB per UTC day. Set a limit to zero to disable that traffic. The first exhausted account or server limit applies. These are engineering defaults for a self-hosted instance, not a billing plan.

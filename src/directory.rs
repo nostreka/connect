@@ -272,13 +272,10 @@ impl Room {
         }
     }
 
-    // Sidebar edits wake readers. Operators only need the directory, presence and grants.
-    pub fn directory(&self, operator: bool) -> &watch::Sender<String> {
-        if operator {
-            &self.operators
-        } else {
-            &self.status
-        }
+    // Sidebar edits wake its readers. Operators, web tabs and phones never receive the
+    // sidebar and only need the directory, presence and grants.
+    pub fn directory(&self, quiet: bool) -> &watch::Sender<String> {
+        if quiet { &self.operators } else { &self.status }
     }
 
     pub fn bump(&mut self) {
@@ -609,7 +606,7 @@ impl State {
         }
         if wait && d["expires"].is_null() && !account.is_empty() && body["wait"] == true {
             let room = self.room(account)?;
-            let status = room.directory(d["operator"] == 1);
+            let status = room.directory(quiet(d));
             if body["version"] == *status.borrow() {
                 return room.wait(status, 20_000);
             }
@@ -644,7 +641,37 @@ impl State {
             {
                 holder.insert("online".into(), json!(room.online(id)));
             }
-            result["version"] = json!(*room.directory(d["operator"] == 1).borrow());
+            result["version"] = json!(*room.directory(quiet(d)).borrow());
+            // Polling every few seconds and after every sidebar edit, a client mostly gets a list
+            // that it already has. The token also names what it asked for, which selects the rows.
+            let asked = [
+                "overview",
+                "sessionManage",
+                "contactOnly",
+                "browserSessions",
+            ]
+            .map(|name| {
+                if body[name] == true || body[name] == 1 {
+                    '1'
+                } else {
+                    '0'
+                }
+            });
+            let directory = format!(
+                "{}.{}",
+                *room.operators.borrow(),
+                asked.iter().collect::<String>()
+            );
+            let unchanged = body["directory"] == directory;
+            result["directory"] = json!(directory);
+            if unchanged {
+                let fields = result.as_object_mut().ok_or(Error(500))?;
+                for name in ["devices", "routes", "contactOnly", "people"] {
+                    fields.remove(name);
+                }
+                fields.insert("unchanged".into(), json!(1));
+                return Ok(Reply::Json(result));
+            }
             let mut devices = result["devices"].take();
             for device in devices
                 .as_array_mut()
@@ -830,9 +857,14 @@ impl State {
 fn validate_wait(body: &Value) -> Result<()> {
     ensure(
         body.get("wait").is_none_or(Value::is_boolean)
-            && body
-                .get("version")
-                .is_none_or(|v| v.as_str().is_some_and(|s| s.len() <= 40)),
+            && ["version", "directory"].iter().all(|name| {
+                body.get(name)
+                    .is_none_or(|v| v.as_str().is_some_and(|s| s.len() <= 40))
+            }),
         400,
     )
+}
+
+pub fn quiet(d: &Value) -> bool {
+    d["operator"] == 1 || d["session"] == true
 }

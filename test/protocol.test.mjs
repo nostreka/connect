@@ -1480,6 +1480,47 @@ test("session use slides the idle limit and expiry withdraws every route", { tim
   assert.equal((await status(operator)).routes.some(r => r.device === tab.client.id), false);
 });
 
+// Operators ask every six seconds and a sidebar edit wakes its readers. Repeating the list cost gigabytes a day,
+// and an answer that hides a real change would keep a withdrawn grant alive.
+test("an unchanged directory is named instead of repeated, and only sidebar readers follow its edits", async t => {
+  const srv = await start(t);
+  const { owner, operator } = await enrolled(srv);
+  const status = async (device, body) => (await post(srv, "status", device.token, body)).json;
+  const phone = await linkDevice(srv, srv.token());
+  const host = makeGrant(operator.id, phone.id, "host");
+  assert.equal((await post(srv, "approve", owner.token, { id: phone.id, session: true, routes: [host.grant] })).status, 204);
+  assert.equal((await post(srv, "start", owner.token, { key: opaque(64), box: opaque(128) })).status, 204);
+
+  const full = await status(operator);
+  const short = await status(operator, { directory: full.directory });
+  const { devices, routes, contactOnly, people, ...rest } = full;
+  assert.ok(devices.length && routes.length && contactOnly && people);
+  assert.deepEqual(short, { ...rest, unchanged: 1 });
+  // Other questions select other rows.
+  assert.ok((await status(operator, { directory: full.directory, sessionManage: 1 })).devices);
+  assert.ok((await status(operator, { directory: "older" })).devices);
+  assert.equal((await post(srv, "status", operator.token, { directory: 1 })).status, 400);
+
+  const reader = await status(owner), session = await status(phone);
+  const socket = await control(t, srv, phone, []);
+  const woken = status(owner, { wait: true, version: reader.version, directory: reader.directory });
+  const sleeping = status(phone, { wait: true, version: session.version, directory: session.directory });
+  await delay(50);
+  assert.equal((await post(srv, "write", owner.token, { revision: 1, epoch: 1, box: opaque(128) })).status, 204);
+  const edited = await woken;
+  assert.equal(edited.revision, 2);
+  assert.equal(edited.unchanged, 1);
+  assert.notEqual(edited.version, reader.version);
+  assert.equal((await status(phone)).version, session.version);
+
+  assert.equal((await post(srv, "revoke", owner.token, { id: host.id })).status, 204);
+  assert.equal((await sleeping).routes.find(r => r.id === host.id)?.pending ?? true, true);
+  assert.equal(JSON.parse(await socket.next()).sequence, 1);
+  const after = await status(operator, { directory: full.directory });
+  assert.equal(after.routes.find(r => r.id === host.id).pending, true);
+  assert.notEqual(after.directory, full.directory);
+});
+
 // Sessions cannot receive desktop grants and repeated requests within the same hour must not rewrite last use.
 test("session approval excludes elevated roles and only recipient route requests count", async t => {
   const srv = await start(t);

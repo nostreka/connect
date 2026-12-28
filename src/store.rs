@@ -160,6 +160,7 @@ impl DeviceRow {
             "keyBox": self.key_box,
             "keySender": self.key_sender,
             "services": self.services,
+            "session": self.session,
         })
     }
 }

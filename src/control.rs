@@ -5,7 +5,7 @@ use crate::guests::{self, Link};
 use crate::legacy::Pair;
 use crate::{
     digest,
-    directory::{Reply, Room, State},
+    directory::{Reply, Room, State, quiet},
     error::{Error, Result, ensure},
     now,
     push::Notice,
@@ -312,7 +312,7 @@ impl State {
             Some(flag) => flag.as_bool().ok_or(Error(400))?,
             None => false,
         };
-        let (operator, web) = match ticket.kind {
+        let (quiet, web) = match ticket.kind {
             Kind::Device(auth) => {
                 let d = self.device(&auth)?;
                 ensure(
@@ -345,7 +345,7 @@ impl State {
                         [&device],
                         |r| r.get(0),
                     )?;
-                (d["operator"] == 1, web)
+                (quiet(&d), web)
             }
             Kind::Relay(owner) => {
                 let room = self.rooms.get(&account).ok_or(Error(410))?;
@@ -435,7 +435,7 @@ impl State {
         if hosting {
             room.bump();
         }
-        let events = room.directory(operator).subscribe();
+        let events = room.directory(quiet).subscribe();
         let mut ready = json!({"type":"ready","wire":2,"version":*events.borrow(),"legacy":visible,
             "leaseMs":LEASE_MS,"maxFrame":65536});
         if resumes && !hosting {
@@ -598,9 +598,9 @@ impl State {
         // Nothing may fail once the endpoint has moved, or no socket would own it.
         let endpoint = &self.rooms[&account].clients[&id];
         let guest = endpoint.guest.is_some();
-        let operator = !guest
+        let quiet = !guest
             && self.store.db.query_row(
-                "SELECT operator FROM devices WHERE id=?",
+                "SELECT operator OR sessionLastUsed IS NOT NULL FROM devices WHERE id=?",
                 [&endpoint.device],
                 |r| r.get(0),
             )?;
@@ -623,7 +623,7 @@ impl State {
         let feed = if guest {
             &room.guests
         } else {
-            room.directory(operator)
+            room.directory(quiet)
         };
         let events = feed.subscribe();
         let mut ready = json!({"type":"ready","wire":2,"version":*events.borrow(),"channels":channels,
