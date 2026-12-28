@@ -223,6 +223,12 @@ impl Assets {
                     add("client/view", file)?;
                 }
             }
+            // The page for people who come with a link to a file.
+            for file in ["link.js", "link.css"] {
+                if root.join("web/page").join(file).exists() {
+                    add("web/page", file)?;
+                }
+            }
             for entry in fs::read_dir(root.join("client/view"))? {
                 let name = entry?.file_name();
                 if let Some(file) = name
@@ -246,6 +252,9 @@ impl Assets {
             }
             for file in ["transport.mjs", "control.mjs", "channel.mjs"] {
                 add("shared", file)?;
+            }
+            if let Ok(page) = fs::read(root.join("web/page/link.html")) {
+                files.insert("/link".into(), Asset::new("link.html", page, true));
             }
             let module = fs::read(root.join("overlay/src/zen/urlbar/NostrekaConnect.sys.mjs"))?;
             files.insert(

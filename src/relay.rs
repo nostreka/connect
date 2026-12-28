@@ -108,6 +108,7 @@ impl Outbox {
 struct Binding {
     to: Outbox,
     lease: Lease,
+    budget: Arc<Budget>,
     space: Arc<Semaphore>,
     stalled: Arc<AtomicI64>,
 }
@@ -129,20 +130,18 @@ impl Binding {
 #[derive(Clone)]
 pub struct Port {
     pub out: Outbox,
-    pub budget: Arc<Budget>,
     channels: Arc<Mutex<HashMap<u32, Binding>>>,
 }
 
 impl Port {
-    pub fn new(out: Outbox, budget: Arc<Budget>) -> Self {
+    pub fn new(out: Outbox) -> Self {
         Self {
             out,
-            budget,
             channels: Default::default(),
         }
     }
 
-    pub fn bind(&self, id: u32, peer: &Port, lease: Lease) -> bool {
+    pub fn bind(&self, id: u32, peer: &Port, lease: Lease, budget: &Arc<Budget>) -> bool {
         let mut channels = self.channels.lock().unwrap();
         if channels.get(&id).is_some_and(|b| b.to.id == peer.out.id) {
             return false;
@@ -152,6 +151,7 @@ impl Port {
             Binding {
                 to: peer.out.clone(),
                 lease,
+                budget: budget.clone(),
                 space: Arc::new(Semaphore::new(256 * 1024)),
                 stalled: Arc::new(AtomicI64::new(0)),
             },
@@ -214,7 +214,7 @@ impl Port {
             };
             slot
         };
-        self.budget.charge(dir, bytes.len()).await?;
+        binding.budget.charge(dir, bytes.len()).await?;
         ensure(
             live(&binding.lease) && binding.to.open() && self.out.open(),
             410,

@@ -461,6 +461,7 @@ struct Credit {
 
 pub struct Budget {
     account: String,
+    guests: bool,
     relay_rate: usize,
     relay_burst: usize,
     credit: Mutex<Credit>,
@@ -470,6 +471,7 @@ impl Budget {
     pub fn new(account: &str, tier: Tier) -> Self {
         Self {
             account: account.to_string(),
+            guests: false,
             relay_rate: tier.relay_rate,
             relay_burst: tier.relay_burst,
             credit: Mutex::new(Credit {
@@ -477,6 +479,15 @@ impl Budget {
                 left: 0,
                 rate: Rate::new(tier.relay_burst),
             }),
+        }
+    }
+
+    /// Guests of links draw on the account's allowance, but never on more than half
+    /// of it. A link passed around must not cut the owner off from their computers.
+    pub fn guests(account: &str, tier: Tier) -> Self {
+        Self {
+            guests: true,
+            ..Self::new(account, tier)
         }
     }
 
@@ -497,9 +508,15 @@ impl Budget {
         if c.left < n as i64 {
             let need = n as i64 - c.left;
             let account = self.account.clone();
+            let guests = self.guests;
             c.left += dir
                 .call(move |d| {
                     let tier = d.tier(&account)?;
+                    let mut block = 256 * 1024;
+                    if guests {
+                        let caps = (tier.relay / 2, i64::MAX);
+                        block = reserve(&d.store.db, &account, day, "links", caps, need, block)?;
+                    }
                     reserve(
                         &d.store.db,
                         &account,
@@ -507,7 +524,7 @@ impl Budget {
                         "relay",
                         (tier.relay, d.limits.total),
                         need,
-                        256 * 1024,
+                        block,
                     )
                 })
                 .await?;
@@ -520,8 +537,8 @@ impl Budget {
     pub fn release(&self, db: &Connection) -> Result<()> {
         let mut c = self.credit.try_lock().map_err(|_| Error(503))?;
         if c.left > 0 {
-            db.execute("UPDATE egress SET bytes=bytes-? WHERE day=? AND kind='relay' AND account IN ('',?)",
-                params![c.left,c.day,self.account])?;
+            db.execute("UPDATE egress SET bytes=bytes-? WHERE day=? AND (kind='relay' OR kind='links' AND ?) AND account IN ('',?)",
+                params![c.left,c.day,self.guests,self.account])?;
             c.left = 0;
         }
         Ok(())

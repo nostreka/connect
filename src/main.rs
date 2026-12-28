@@ -6,6 +6,7 @@ mod directory;
 mod error;
 mod http;
 mod legacy;
+mod links;
 mod push;
 mod quota;
 mod relay;

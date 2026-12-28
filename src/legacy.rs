@@ -104,7 +104,7 @@ impl State {
             with_tet: None,
             lease: Arc::new(AtomicI64::new(grant.expires)),
         });
-        let port = Port::new(out, room.budget.clone());
+        let port = Port::new(out);
         let target = if is_host {
             &mut pair.host
         } else {
@@ -124,7 +124,8 @@ impl State {
         }
         if let (Some(host), Some(device)) = (&pair.host, &pair.device) {
             for (here, peer) in [(host, device), (device, host)] {
-                here.port.bind(0, &peer.port, pair.lease.clone());
+                here.port
+                    .bind(0, &peer.port, pair.lease.clone(), &room.budget);
                 here.port.out.text(peer.nonce.clone());
             }
         } else if !is_host {
