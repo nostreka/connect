@@ -29,9 +29,10 @@ The service listens on IPv4 loopback by default. A liveness probe can request `G
 - `CONNECT_STUN_PORT` turns on the built-in STUN service on this UDP port, usually `3478`. It tells a device its public address, so computers behind a router can connect directly. It stores nothing and carries no conversation traffic. It listens on `CONNECT_BIND`. Publish the port without a proxy that hides the sender's address.
 - `CONNECT_STUN` is the STUN address clients use, for example `stun:stun.example.org:3478`. With `CONNECT_STUN_PORT` it defaults to the host name in `CONNECT_ORIGIN`. Set it when the port is published at another address. In Docker without IPv6, use the server's IPv4 address, because requests over IPv6 arrive from Docker's own proxy. Set it alone to use another server you operate or trust. Without either, peers can still try reachable local addresses and use the encrypted relay. Each account can turn STUN off for all its devices under **Fleet** in the Nostreka browser.
 - `CONNECT_APNS_KEY_FILE`, `CONNECT_APNS_KEY_ID` and `CONNECT_APNS_TEAM_ID` turn on [phone notifications](#notify-a-phone). Set all three or none.
+- `CONNECT_LINKS_DOMAIN` turns on [links to a local web server](#links-to-a-local-web-server) under this domain, for example `link.example.org`. It takes effect for accounts whose tier sets `webLinks`.
 - `CONNECT_AI_DIR` is optional. Point it at a compatible, extracted [Nostreka AI](https://github.com/nostreka/nostreka) package containing the web assets, transport and Connect client. Connect reads a fixed set of assets from that directory at startup. The browser runs Clerk on the management and sign-in pages. The separate `/app/` document runs scripts from the static package. Scripts on this origin can use saved browser credentials. Anyone who can replace the web client can read secrets entered there. Protect the package, server and origin accordingly.
 
-For multiple computers, use an HTTPS reverse proxy. Preserve the external Host, Origin and Authorization headers, paths and WebSocket upgrades on `/v1/relay`, `/v2/control` and `/v2/relay`. Forward the complete `/v2/` prefix, including binary HTTPS requests. Keep `Referrer-Policy: strict-origin` on the sign-in pages. Allow 17 MiB request bodies for a 16 MiB encoded encrypted snapshot plus metadata, at least 30 seconds for long polling and more than 60 seconds of idle time on WebSockets. Allow enough open files for both client and upstream sockets at the proxy. The server caps upgraded sockets at 16,384, including up to 1,024 legacy sockets. Keep credentials, tickets, account IDs and request and response bodies out of logs. Anyone who can reach the listener can start enrollment. Restrict access, rate-limit requests and review Clerk production settings before exposing an instance.
+For multiple computers, use an HTTPS reverse proxy. Preserve the external Host, Origin and Authorization headers, paths and WebSocket upgrades on `/v1/relay`, `/v2/control`, `/v2/relay` and `/v2/links`. `/v2/links/visit` upgrades to `nostreka-link`, so let the proxy pass other protocols too. Forward the complete `/v2/` prefix, including binary HTTPS requests. Keep `Referrer-Policy: strict-origin` on the sign-in pages. Allow 17 MiB request bodies for a 16 MiB encoded encrypted snapshot plus metadata, at least 30 seconds for long polling and more than 60 seconds of idle time on WebSockets. Allow enough open files for both client and upstream sockets at the proxy. The server caps upgraded sockets at 16,384, including up to 1,024 legacy sockets. Keep credentials, tickets, account IDs and request and response bodies out of logs. Anyone who can reach the listener can start enrollment. Restrict access, rate-limit requests and review Clerk production settings before exposing an instance.
 
 The public service at `https://ai.nos.re` links to its terms and privacy notice on the sign-in and pairing pages. By creating an account, users confirm they are at least 18 and accept the terms. Other installations provide their own service information. Connect serves its licenses and a link to the matching sources at `/NOTICES.txt`.
 
@@ -40,6 +41,14 @@ The public service at `https://ai.nos.re` links to its terms and privacy notice 
 `POST /v1/status` advertises `peer: 1`. A manager can grant `service: "peer"` between two distinct, approved operators of the same account that both offer `host`. The usual route names the caller as `device` and the receiver as `host`. The reverse direction needs its own grant. Existing host registrations stay valid.
 
 Both operators include `peer: 1` alongside `services: ["host", …]` in their native `/v2/control` hello. A caller opening a peer route to an online host without that capability receives `upgrade_required`. Web and legacy transports cannot use these routes. The host checks the encrypted grant and the local owner before serving a link.
+
+## Links to a local web server
+
+An approved computer can publish a local web server at `https://<label>.<CONNECT_LINKS_DOMAIN>` for anyone who has the address. The 26-character label is the only secret. **Connect can read this traffic**, unlike everything else it relays. It keeps the links in memory only and never logs them.
+
+Set `CONNECT_LINKS_DOMAIN` and give the accounts that may publish a tier with `webLinks`, the number of links one computer can have at once (0 by default, at most 64). Whoever may publish puts pages on your domain, so keep it off for accounts you don't know. Use a domain that shares no parent with a service that relies on cookies, because these pages can set cookies for the parent domain. Point a wildcard DNS record at the proxy and serve it with one wildcard certificate. A certificate for each name would put the labels in public certificate logs. Keep request hosts out of the proxy's logs.
+
+The computer takes a ticket from `POST /v2/attach` and sends `{"wire":2,"ticket","links":[{"label","expires"}]}` as the first message on `/v2/links`. Connect answers `{"type":"ready","host"}`. Every later `{"links":[…]}` replaces the list. A link ends with all its connections when it leaves the list, reaches `expires` or its computer disconnects. Connect checks the computer's approval and tier every 15 seconds. It asks for an upstream connection with `{"type":"visit","label","ticket"}`. The computer answers with `GET /v2/links/visit`, `Authorization: Bearer <ticket>` and `Upgrade: nostreka-link`. After `101` that connection carries plain HTTP/1.1 requests to the computer. Traffic counts toward the account's relay limits.
 
 ## Questions between Tet homes
 
@@ -119,7 +128,8 @@ Set `CONNECT_TIERS_FILE` to override per-account limits by tier while keeping in
       "opensPerSec": 128,
       "opensBurst": 512,
       "signalsKibPerSec": 1024,
-      "signalsBurstKib": 4096
+      "signalsBurstKib": 4096,
+      "webLinks": 16
     }
   },
   "accounts": {

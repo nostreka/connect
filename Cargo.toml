@@ -12,7 +12,7 @@ brotli = "8"
 bytes = "1"
 flate2 = "1"
 futures-util = { version = "0.3", features = ["sink"] }
-hyper = { version = "1", features = ["server", "http1"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
