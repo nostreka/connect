@@ -218,15 +218,10 @@ impl Assets {
             }
             // The Browser viewer. Packages from before web sessions could open
             // Browser tabs do not contain it.
-            for file in ["gecko.html", "browser.js"] {
+            // Their page for people who come with a link is optional too.
+            for file in ["gecko.html", "browser.js", "link.js"] {
                 if root.join("client/view").join(file).exists() {
                     add("client/view", file)?;
-                }
-            }
-            // The page for people who come with a link to a file.
-            for file in ["link.js", "link.css"] {
-                if root.join("web/page").join(file).exists() {
-                    add("web/page", file)?;
                 }
             }
             for entry in fs::read_dir(root.join("client/view"))? {

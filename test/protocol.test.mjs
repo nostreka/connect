@@ -90,7 +90,7 @@ function makeAiDir(t) {
     ["web/page/bridge.js", "export {};"],
     ["web/page/portal.js", "export {};"],
     ["web/page/link.html", "<!doctype html><p>link</p>"],
-    ["web/page/link.js", "export {};"],
+    ["client/view/link.js", "export {};"],
     ["web/page/index.html", '<!doctype html><head><meta name="connect-api" content="5"></head><body>Opening the host…</body>'],
     ["shared/transport.mjs", "export {};"],
     ["overlay/src/zen/urlbar/NostrekaConnect.sys.mjs", "export {};"],
@@ -241,7 +241,7 @@ test("sign-in and the static API 5 client are served with their own policies", a
   assert.match(csp, /worker-src 'none'/);
   assert.doesNotMatch(csp, /unsafe|clerk|issuer|v1\/relay/i);
   for (const file of ["app.js", "ui.js", "integration.js", "view.css", "web.js", "web.css", "exchange.js", "bridge.js",
-    "portal.js", "profile.js", "connect.mjs", "transport.mjs", "channel.mjs", "control.mjs", "tet-small.svg", "nostreka.svg"]) {
+    "portal.js", "profile.js", "connect.mjs", "transport.mjs", "channel.mjs", "control.mjs", "tet-small.svg", "nostreka.svg", "link.js"]) {
     assert.equal((await fetch(srv.origin + "/app/" + file)).status, 200);
   }
   assert.equal(await (await fetch(srv.origin + "/app/device.js")).text(), "export const version = 3;");
