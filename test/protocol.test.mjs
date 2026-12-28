@@ -550,6 +550,49 @@ test("update status reports live holder presence and failure reporters without e
   assert.deepEqual((await post(srv, "status", peer.token)).json.updates, { busy: false, failedBuilds: [] });
 });
 
+// A client that opened Fleet before a passphrase change would write under the old key, and no passphrase would open it.
+test("after a passphrase change only a declared change can bring another salt", async t => {
+  const srv = await start(t);
+  const owner = await linkDevice(srv, srv.token());
+  assert.equal((await post(srv, "start", owner.token)).status, 204);
+  const sealed = salt => Buffer.concat([salt, randomBytes(64)]).toString("base64url");
+  const [older, first, second, third] = Array.from({ length: 4 }, () => randomBytes(32));
+  let box = sealed(older), generation = 0;
+  const write = async (salt, fields = {}) => {
+    const next = sealed(salt);
+    const { status } = await post(srv, "vault", owner.token, { box: next, previous: digest(box), generation, ...fields });
+    if (status === 204) box = next;
+    return status;
+  };
+  const browser = async salt => {
+    const next = sealed(salt);
+    const { status } = await post(srv, "browser", owner.token,
+      { box: next, previous: digest(box), generation, grants: [], withdraw: [] });
+    if (status === 200) { box = next; generation++; }
+    return status;
+  };
+  assert.equal((await post(srv, "vault", owner.token, { box, rekey: true })).status, 400);
+  assert.equal((await post(srv, "vault", owner.token, { box })).status, 204);
+  // Converting an older vault picks a new salt too.
+  assert.equal(await write(first), 204);
+  assert.equal(await browser(older), 200);
+  assert.equal(await write(first), 204);
+  assert.equal(await write(first, { rekey: true }), 400);
+  for (const rekey of [false, 1, null]) assert.equal(await write(second, { rekey }), 400);
+  assert.equal(await write(second, { rekey: true, previous: digest("stale") }), 409);
+  assert.equal(await write(second, { rekey: true }), 204);
+  await srv.stop();
+  const after = await start(t, { data: srv.data, port: new URL(srv.origin).port });
+  assert.equal(await write(first), 409);
+  assert.equal(await browser(first), 409);
+  assert.deepEqual((await post(after, "vault", owner.token)).json, { box });
+  assert.equal(await write(second), 204);
+  assert.equal(await browser(second), 200);
+  assert.equal(await write(third, { rekey: true }), 204);
+  assert.equal(await write(second), 409);
+  assert.equal(await write(third), 204);
+});
+
 // Agents run on hosts. A copy of the vault there would let them guess the passphrase offline.
 test("a host can neither read nor write the vault", async t => {
   const srv = await start(t);
