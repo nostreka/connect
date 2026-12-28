@@ -41,6 +41,7 @@ pub struct Tier {
     pub opens_burst: usize,
     pub signals_rate: usize,
     pub signals_burst: usize,
+    pub web_links: usize,
 }
 
 impl Default for Tier {
@@ -68,6 +69,8 @@ impl Default for Tier {
             opens_burst: 96,
             signals_rate: 128 * KIB,
             signals_burst: 512 * KIB,
+            // Public pages on this server's domain. The operator picks who may publish.
+            web_links: 0,
         }
     }
 }
@@ -106,6 +109,7 @@ struct TierPatch {
     opens_burst: Option<usize>,
     signals_kib_per_sec: Option<usize>,
     signals_burst_kib: Option<usize>,
+    web_links: Option<usize>,
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -229,6 +233,9 @@ impl Tier {
         if let Some(v) = patch.signals_burst_kib {
             // Burst must exceed the 48 KiB max signal payload + 64 B overhead.
             self.signals_burst = scale_usize(v, KIB, &f("signalsBurstKib"), 64, 1024 * 1024)?;
+        }
+        if let Some(v) = patch.web_links {
+            self.web_links = bounded_usize(v, &f("webLinks"), 0, 64)?;
         }
         if self.sync_total_bytes < self.sync_live_bytes {
             return Err(invalid(format!(

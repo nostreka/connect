@@ -6,6 +6,7 @@ use crate::{
     digest,
     directory::{Directory, Reply, Request},
     error::{Error, Result, ensure},
+    links::Links,
     quota::{MIB, Rate},
     relay, valid_id,
 };
@@ -104,6 +105,7 @@ pub struct App {
     blocks: Arc<Semaphore>,
     max_commit_body: usize,
     max_json_tokens: usize,
+    pub links: Option<Arc<Links>>,
 }
 
 impl App {
@@ -144,6 +146,7 @@ impl App {
             blocks: Arc::new(Semaphore::new(32)),
             max_commit_body,
             max_json_tokens,
+            links: None,
         }
     }
 
@@ -158,10 +161,16 @@ impl App {
         ensure(parts.headers.get_all("origin").iter().count() <= 1, 403)?;
         if parts.method == Method::GET {
             ensure(!parts.headers.contains_key("service-worker"), 403)?;
+            if let Some(links) = &self.links
+                && path == "/v2/links/visit"
+            {
+                return links.dialed(&mut parts);
+            }
             let kind = match path {
                 "/v1/relay" => "legacy",
                 "/v2/control" => "control",
                 "/v2/relay" => "relay",
+                "/v2/links" if self.links.is_some() => "links",
                 _ => {
                     let response = self.assets.get(path, &parts.headers)?;
                     // Keep the small sign-in and configuration documents available
@@ -188,7 +197,8 @@ impl App {
             )?;
             let restart = self.restart.subscribe();
             ensure(!*restart.borrow(), 503)?;
-            let slot = acquire(&self.sockets)?;
+            let links = self.links.as_ref().filter(|_| kind == "links");
+            let slot = acquire(links.map_or(&self.sockets, |l| &l.sockets))?;
             let old = if kind == "legacy" {
                 Some(acquire(&self.legacy)?)
             } else {
@@ -200,6 +210,7 @@ impl App {
                 .map_err(|_| Error(400))?;
             let dir = self.dir.clone();
             let space = self.relay_space.clone();
+            let links = links.cloned();
             return Ok(upgrade
                 .read_buffer_size(2048)
                 .write_buffer_size(0)
@@ -208,6 +219,10 @@ impl App {
                 .max_frame_size(relay::MAX_FRAME)
                 .on_upgrade(move |socket| async move {
                     let _slots = (slot, old);
+                    if let Some(links) = links {
+                        drop(pending);
+                        return links.publish(socket, restart).await;
+                    }
                     relay::run(socket, dir, kind, space, pending, restart).await;
                 }));
         }
@@ -497,6 +512,12 @@ pub async fn serve(listener: TcpListener, app: App) -> io::Result<()> {
             let handler = service_fn(move |req: hyper::Request<Incoming>| {
                 let app = app.clone();
                 async move {
+                    // Pages behind links keep their own headers. They share nothing with this origin.
+                    if let Some(links) = &app.links
+                        && let Some(label) = links.label(req.headers())
+                    {
+                        return Ok(links.visit(&label, req).await);
+                    }
                     let preview = req.uri().path() == "/app/preview.html";
                     let mut res = app
                         .handle(peer.ip(), req)

@@ -194,6 +194,36 @@ impl State {
         ))
     }
 
+    pub fn publisher(&mut self, hello: &Value) -> Result<crate::links::Publisher> {
+        ensure(hello["wire"] == 2, 400)?;
+        let ticket = self
+            .tickets
+            .take(&digest(string(hello, "ticket")?))
+            .ok_or(Error(403))?;
+        let Kind::Device(auth) = ticket.kind else {
+            return Err(Error(403));
+        };
+        ensure(ticket.expires > now(), 403)?;
+        self.may_publish(&auth, &ticket.account)?;
+        Ok(crate::links::Publisher {
+            tier: self.tier(&ticket.account)?,
+            account: ticket.account,
+            device: ticket.device,
+            auth,
+        })
+    }
+
+    pub fn may_publish(&self, auth: &str, account: &str) -> Result<()> {
+        let d = self.device(auth)?;
+        ensure(
+            d["account"] == account
+                && d["operator"] == 1
+                && d["expires"].is_null()
+                && self.tier(account)?.web_links > 0,
+            403,
+        )
+    }
+
     pub fn authorize(&self, id: &str, token: &str, with_tet: Option<&str>) -> Result<Grant> {
         ensure(valid_id(id) && valid_id(token), 403)?;
         let hash = digest(token);
