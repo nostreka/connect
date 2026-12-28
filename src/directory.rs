@@ -10,7 +10,7 @@ use crate::{
     now,
     quota::{self, Budget, Limits, Rate, Tier},
     random,
-    store::Store,
+    store::{OwnerBlock, Store},
     sync,
 };
 use bytes::Bytes;
@@ -121,7 +121,7 @@ impl Directory {
     pub async fn request(&self, req: Arc<Request>, wait: bool) -> Result<Reply> {
         let access = matches!(
             req.action.as_str(),
-            "remove" | "revoke" | "logout" | "block" | "browser"
+            "remove" | "revoke" | "logout" | "block" | "owner-block" | "browser"
         ) || req.action == "sync/commit" && req.body["op"] == "remove";
         if !matches!(req.action.as_str(), "read" | "sync/block") {
             return self.enqueue(access, move |s| s.request(&req, wait)).await;
@@ -354,6 +354,7 @@ pub enum Reply {
 pub struct Request {
     pub auth: String,
     pub identity: Option<Identity>,
+    pub owner_block: Option<OwnerBlock>,
     pub action: String,
     pub body: Value,
     pub bytes: Option<Bytes>,
@@ -715,9 +716,25 @@ impl State {
         }
     }
 
+    fn owner_block(&mut self, block: &OwnerBlock) -> Result<Reply> {
+        ensure(block.instance == self.instance, 403)?;
+        let account = self
+            .store
+            .owner_block_account(&block.owner, &block.public_key)?;
+        self.access_with_people(&account, |s| {
+            s.store.block(&account, &block.target)?;
+            s.invalidate(&account)
+        })?;
+        self.changed(&account, "block");
+        Ok(Reply::Json(Value::Null))
+    }
+
     pub fn request(&mut self, req: &Request, wait: bool) -> Result<Reply> {
         if let Some(id) = &req.identity {
             return self.session(req, id);
+        }
+        if let Some(block) = &req.owner_block {
+            return self.owner_block(block);
         }
         let action = req.action.as_str();
         let body = &req.body;
@@ -769,6 +786,8 @@ impl State {
             let value = self.store.vault(&d, body)?;
             if let Some(sealed) = value["box"].as_str() {
                 quota::sync(&self.store.db, &self.limits, tier, account, sealed.len())?;
+            } else {
+                self.changed(account, action);
             }
             return Ok(Reply::Json(value));
         }

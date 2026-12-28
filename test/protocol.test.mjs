@@ -2606,3 +2606,120 @@ test("queued deliveries recheck access and APNs errors are never retried", { tim
   for (const bearer of [seen[500], seen[503], last.bearer]) assert.equal(bearer, seen[429]);
   assert.equal(apns.requests.length, 0);
 });
+
+// Catches a signed owner block failing WebCrypto verification, accepting a non-vaulted or wrong-instance
+// signer, touching another account or a vaulted key, failing to close live channels, or breaking /v1/block.
+test("/v1/owner-block verifies WebCrypto P-256 owner signatures, invalidates channels and is idempotent", { timeout: 20000 }, async t => {
+  const srv = await start(t);
+  const jwt = srv.token();
+  const makeWebCryptoDevice = async (clerkToken, opts = {}) => {
+    const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+    const publicKey = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey)).toString("base64url");
+    const token = opaque();
+    const linked = await post(srv, "link", token, { name: digest(publicKey).slice(0, 12), publicKey, ...opts });
+    assert.equal(linked.status, 201);
+    const { id } = linked.json;
+    if (clerkToken) assert.equal((await post(srv, "identify", clerkToken, { id })).status, 204);
+    return { id, token, publicKey, privateKey: pair.privateKey };
+  };
+  const signBlock = async (signer, instance, target, overrides = {}) => {
+    const owner = overrides.owner ?? signer.id;
+    const payload = Buffer.from(JSON.stringify(["nostreka/owner-block/1", instance, owner, target]));
+    const sig = Buffer.from(
+      await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signer.privateKey, payload),
+    ).toString("base64url");
+    return { instance, owner, target, publicKey: signer.publicKey, signature: sig, ...overrides };
+  };
+  const ownerBlock = async body => {
+    const res = await fetch(srv.origin + "/v1/owner-block", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return res.status;
+  };
+
+  const owner = await makeWebCryptoDevice(jwt);
+  assert.equal((await post(srv, "start", owner.token)).status, 204);
+  const { instance } = (await post(srv, "status", owner.token)).json;
+  const host = await linkDevice(srv, jwt, { operator: true, services: ["host", "tet"] });
+  assert.equal((await post(srv, "approve", owner.token, { id: host.id, trustOperator: true })).status, 204);
+
+  const computer = await makeWebCryptoDevice(null);
+  const route = makeGrant(host.id, computer.id, "host");
+  const phone = await linkDevice(srv, jwt);
+  assert.equal((await post(srv, "approve", owner.token, { id: phone.id, session: true, routes: [makeGrant(host.id, phone.id, "host").grant] })).status, 204);
+
+  // Another account's device must never be blockable by this owner.
+  const otherJwt = srv.token({ sub: "other-user" });
+  const otherOwner = await linkDevice(srv, otherJwt);
+  assert.equal((await post(srv, "start", otherOwner.token)).status, 204);
+
+  // Before adopt (vaulted=0) and before any vault is stored: no ownerVaulted, no vaultHash.
+  const phoneBefore = (await post(srv, "status", phone.token)).json;
+  assert.equal(phoneBefore.ownerVaulted, undefined);
+  assert.equal(phoneBefore.vaultHash, undefined);
+  assert.equal(await ownerBlock(await signBlock(owner, instance, phone.id)), 403);
+  assert.equal((await post(srv, "status", phone.token)).json.status, "connected");
+
+  // Store vault and move owner key into the vault via adopt.
+  const vaultBox = opaque(128);
+  assert.equal((await post(srv, "vault", owner.token, { box: vaultBox })).status, 204);
+  assert.equal((await post(srv, "adopt", owner.token, { id: computer.id, routes: [route.grant] })).status, 204);
+
+  // Non-operator recipients (installed computer and phone session) get ownerVaulted:true and vaultHash,
+  // including on unchanged polls; operators get neither.
+  for (const recipient of [computer, phone]) {
+    const first = (await post(srv, "status", recipient.token)).json;
+    assert.equal(first.ownerVaulted, true);
+    assert.equal(first.vaultHash, digest(vaultBox));
+    const again = (await post(srv, "status", recipient.token, { directory: first.directory })).json;
+    assert.equal(again.unchanged, 1);
+    assert.equal(again.ownerVaulted, true);
+    assert.equal(again.vaultHash, digest(vaultBox));
+  }
+  const hostStatus = (await post(srv, "status", host.token)).json;
+  assert.equal(hostStatus.ownerVaulted, undefined);
+  assert.equal(hostStatus.vaultHash, undefined);
+  const nextVaultBox = opaque(128);
+  assert.equal((await post(srv, "vault", owner.token, { box: nextVaultBox, previous: digest(vaultBox) })).status, 204);
+  assert.equal((await post(srv, "status", phone.token)).json.vaultHash, digest(nextVaultBox));
+
+  // Rejection cases: wrong instance, non-manager signer, bad signature, fingerprint mismatch,
+  // extra field, vaulted target, cross-account target, nonexistent target.
+  assert.equal(await ownerBlock(await signBlock(owner, opaque(), computer.id)), 403);
+  assert.equal(await ownerBlock(await signBlock(computer, instance, phone.id)), 403);
+  assert.equal(await ownerBlock({ ...(await signBlock(owner, instance, computer.id)), target: phone.id }), 401);
+  assert.equal(await ownerBlock({ ...(await signBlock(computer, instance, phone.id)), publicKey: owner.publicKey, owner: owner.id }), 401);
+  assert.equal(await ownerBlock({ ...(await signBlock(owner, instance, computer.id)), owner: phone.id }), 400);
+  assert.equal(await ownerBlock({ ...(await signBlock(owner, instance, computer.id)), extra: 1 }), 400);
+  assert.equal(await ownerBlock(await signBlock(owner, instance, owner.id)), 404);
+  assert.equal(await ownerBlock(await signBlock(owner, instance, otherOwner.id)), 404);
+  assert.equal(await ownerBlock(await signBlock(owner, instance, opaque())), 404);
+  assert.equal((await post(srv, "status", otherOwner.token)).json.status, "connected");
+
+  // Open live control + v2 relay channel between host and computer, then block computer via /v1/owner-block.
+  const hostCtrl = await control(t, srv, host, ["host"]);
+  const compCtrl = await control(t, srv, computer);
+  const channel = await openChannel(compCtrl, hostCtrl, route);
+  const signed = await signBlock(owner, instance, computer.id);
+  assert.equal(await ownerBlock(signed), 204);
+
+  // Live control socket and active channel are invalidated immediately.
+  assert.equal(await compCtrl.closed(), 4003);
+  const closed = await hostCtrl.event("closed");
+  assert.equal(closed.channel, channel);
+  assert.equal(closed.code, 4003);
+  assert.equal((await post(srv, "status", computer.token)).status, 401);
+  assert.equal((await post(srv, "status", computer.token)).json.code, "revoked");
+  const fleet = (await post(srv, "fleet", jwt)).json.devices;
+  assert.deepEqual(fleet.find(d => d.id === computer.id), { id: computer.id, blocked: true, online: false });
+
+  // Duplicate signed owner-block succeeds with 204.
+  assert.equal(await ownerBlock(signed), 204);
+
+  // Existing account-authenticated /v1/block remains unaffected.
+  assert.equal((await post(srv, "block", jwt, { id: owner.id })).status, 404);
+  assert.equal((await post(srv, "block", jwt, { id: phone.id })).status, 204);
+  assert.equal((await post(srv, "status", phone.token)).status, 401);
+});

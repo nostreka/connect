@@ -15,7 +15,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
-p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa"] }
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls"] }
 rusqlite = { version = "0.37", features = ["bundled"] }

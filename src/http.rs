@@ -243,6 +243,7 @@ impl App {
             | "/v1/redeem" | "/v1/recover" | "/v1/recovery" | "/v1/accept" => {
                 return Err(Error(410));
             }
+            "/v1/owner-block" => "owner-block",
             "/v2/attach" => "attach",
             "/v2/sync/stage" | "/v2/sync/commit" | "/v2/sync/head" | "/v2/sync/block" => &path[4..],
             _ => path
@@ -252,7 +253,10 @@ impl App {
                 })
                 .ok_or(Error(404))?,
         };
-        let access = matches!(action, "revoke" | "remove" | "block" | "logout" | "browser");
+        let access = matches!(
+            action,
+            "revoke" | "remove" | "block" | "owner-block" | "logout" | "browser"
+        );
         let request = acquire(if access { &self.access } else { &self.requests })?;
         let (req, mut space) = self.parse(action, &parts.headers, Body::new(body)).await?;
         drop(parts);
@@ -283,19 +287,24 @@ impl App {
         h: &HeaderMap,
         body: Body,
     ) -> Result<(Request, Option<OwnedSemaphorePermit>)> {
-        let token = header(h, "authorization")
-            .strip_prefix("Bearer ")
-            .filter(|s| !s.is_empty() && s.len() <= 16 * 1024)
-            .ok_or(Error(401))?;
+        let signed = action == "owner-block";
         let session = matches!(action, "fleet" | "block" | "identify" | "logout");
-        let identity = if session {
-            ensure(header(h, "origin") == self.origin, 403)?;
-            Some(self.clerk.verify(token).await?)
+        let (auth, identity) = if signed {
+            (String::new(), None)
         } else {
-            ensure(valid_id(token), 401)?;
-            None
+            let token = header(h, "authorization")
+                .strip_prefix("Bearer ")
+                .filter(|s| !s.is_empty() && s.len() <= 16 * 1024)
+                .ok_or(Error(401))?;
+            let identity = if session {
+                ensure(header(h, "origin") == self.origin, 403)?;
+                Some(self.clerk.verify(token).await?)
+            } else {
+                ensure(valid_id(token), 401)?;
+                None
+            };
+            (digest(token), identity)
         };
-        let auth = digest(token);
         let media = header(h, "content-type")
             .split(';')
             .next()
@@ -307,8 +316,8 @@ impl App {
             "sync/stage" => 512 * 1024 + 43,
             "sync/commit" => self.max_commit_body,
             // A sleeping long poll retains its parsed request for up to 20s.
-            "read" | "status" | "updates" | "fleet" | "block" | "sync/head" | "sync/block"
-            | "push" => 1024,
+            "read" | "status" | "updates" | "fleet" | "block" | "owner-block" | "sync/head"
+            | "sync/block" | "push" => 1024,
             "write" if raw => 12 * MIB,
             "browser" => 2 * MIB,
             "adopt" => MIB,
@@ -387,6 +396,11 @@ impl App {
             ensure(value.is_object(), 400)?;
             (value, None)
         };
+        let owner_block = if signed {
+            Some(crate::store::verify_owner_block(&body)?)
+        } else {
+            None
+        };
         let binary = header(h, "accept").split(',').any(|s| {
             s.split(';')
                 .next()
@@ -399,6 +413,7 @@ impl App {
                 action: action.to_owned(),
                 auth,
                 identity,
+                owner_block,
                 body,
                 bytes,
                 binary,

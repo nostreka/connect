@@ -3,7 +3,11 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use p256::{PublicKey, elliptic_curve::sec1::ToEncodedPoint};
+use p256::{
+    PublicKey,
+    ecdsa::{Signature, VerifyingKey, signature::Verifier},
+    elliptic_curve::sec1::ToSec1Point,
+};
 use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde_json::{Map, Value, json};
 use url::Url;
@@ -295,16 +299,54 @@ fn valid_snapshot(value: &str) -> bool {
     encoded(value, 40, SNAPSHOT_LIMIT)
 }
 
-pub fn device_id(public_key: &str) -> Result<String> {
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerBlock {
+    pub instance: String,
+    pub owner: String,
+    pub target: String,
+    #[serde(rename = "publicKey")]
+    pub public_key: String,
+    pub signature: String,
+}
+
+fn parse_public_key(public_key: &str) -> Result<PublicKey> {
     ensure(encoded(public_key, 87, 87), 400)?;
     let bytes = URL_SAFE_NO_PAD.decode(public_key).map_err(|_| Error(400))?;
     ensure(bytes.len() == 65 && bytes[0] == 4, 400)?;
     let key = PublicKey::from_sec1_bytes(&bytes).map_err(|_| Error(400))?;
+    ensure(key.to_sec1_point(false).as_bytes() == bytes.as_slice(), 400)?;
+    Ok(key)
+}
+
+pub fn device_id(public_key: &str) -> Result<String> {
+    parse_public_key(public_key)?;
+    Ok(digest(public_key))
+}
+
+pub fn verify_owner_block(body: &Value) -> Result<OwnerBlock> {
+    let req: OwnerBlock = serde_json::from_value(body.clone())?;
     ensure(
-        key.to_encoded_point(false).as_bytes() == bytes.as_slice(),
+        valid_id(&req.instance) && valid_id(&req.owner) && valid_id(&req.target),
         400,
     )?;
-    Ok(digest(public_key))
+    let key = parse_public_key(&req.public_key)?;
+    ensure(ct_eq(&digest(&req.public_key), &req.owner), 400)?;
+    ensure(encoded(&req.signature, 86, 86), 400)?;
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(&req.signature)
+        .map_err(|_| Error(400))?;
+    let sig = Signature::from_slice(&sig_bytes).map_err(|_| Error(400))?;
+    let payload = serde_json::to_vec(&[
+        "nostreka/owner-block/1",
+        req.instance.as_str(),
+        req.owner.as_str(),
+        req.target.as_str(),
+    ])?;
+    VerifyingKey::from(&key)
+        .verify(&payload, &sig)
+        .map_err(|_| Error(401))?;
+    Ok(req)
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -872,6 +914,32 @@ impl Store {
         Ok(accounts)
     }
 
+    pub fn owner_block_account(&self, owner: &str, public_key: &str) -> Result<String> {
+        let now_ms = now();
+        let row = self
+            .db
+            .prepare_cached(
+                "SELECT account, publicKey, manager, vaulted FROM devices \
+                 WHERE id = ?1 AND blocked = 0 AND expires IS NULL AND temporaryUntil IS NULL \
+                 AND (sessionLastUsed IS NULL OR sessionLastUsed > ?2)",
+            )?
+            .query_row(params![owner, session_cutoff(now_ms)], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .optional()?;
+        let (account, stored_key, manager, vaulted) = row.ok_or(Error(401))?;
+        ensure(ct_eq(&stored_key, public_key), 401)?;
+        let account = account.ok_or(Error(403))?;
+        self.check_allowed(&account)?;
+        ensure(manager != 0 && vaulted != 0, 403)?;
+        Ok(account)
+    }
+
     // Called on the writer inside the same transaction that stops forwarding.
     pub fn block(&self, account: &str, id: &str) -> Result<()> {
         let count = self.db.execute(
@@ -1356,6 +1424,7 @@ impl Store {
         let mut devices = Vec::new();
         let mut contact_only = Vec::new();
         let mut sync_available = false;
+        let mut owner_vaulted = false;
         let roster = self.roster(account, now_ms)?;
         let mut map = Map::new();
         if overview || ctx.operator {
@@ -1370,6 +1439,14 @@ impl Store {
         for row in roster {
             if ctx.approved_by == Some(&row.id) && row.manager && row.sidebar && !row.blocked {
                 sync_available = true;
+            }
+            if !ctx.operator
+                && ctx.approved_by == Some(&row.id)
+                && row.manager
+                && row.vaulted
+                && !row.blocked
+            {
+                owner_vaulted = true;
             }
             let visible = overview
                 || row.id == ctx.id
@@ -1433,6 +1510,18 @@ impl Store {
         map.insert("routes".into(), Value::Array(routes));
         if sync_available && installed && ctx.key_box.is_none() {
             map.insert("syncAvailable".into(), json!(true));
+        }
+        if owner_vaulted {
+            map.insert("ownerVaulted".into(), json!(true));
+        }
+        if !ctx.operator
+            && let Some(sealed) = self
+                .db
+                .prepare_cached("SELECT box FROM vaults WHERE account=?")?
+                .query_row([account], |r| r.get::<_, String>(0))
+                .optional()?
+        {
+            map.insert("vaultHash".into(), json!(digest(&sealed)));
         }
         if ctx.operator {
             map.insert("accountId".into(), json!(account));
