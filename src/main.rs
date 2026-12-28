@@ -6,6 +6,7 @@ mod directory;
 mod error;
 mod http;
 mod legacy;
+mod links;
 mod push;
 mod quota;
 mod relay;
@@ -47,6 +48,7 @@ use std::{
     io::{self, Read},
     net::IpAddr,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -231,6 +233,15 @@ async fn start(
     let path = dir.join("connect.sqlite");
     let _lock = lock_directory(&dir)?;
     private_file(&path)?;
+    let links = option("CONNECT_LINKS_DOMAIN");
+    if links.as_deref().is_some_and(|domain| {
+        let host = origin.split_once("://").unwrap().1;
+        !links::valid_domain(domain) || host == domain || host.ends_with(&format!(".{domain}"))
+    }) {
+        return Err(invalid(
+            "Set CONNECT_LINKS_DOMAIN to a host name that does not contain CONNECT_ORIGIN",
+        ));
+    }
     let portal = option("CONNECT_AI_DIR").map(PathBuf::from);
     let apns = push::Apns::from_env()?;
     let mut state =
@@ -260,7 +271,7 @@ async fn start(
     if let Some(apns) = apns {
         tokio::spawn(push::run(apns, deliveries, directory.clone()));
     }
-    let app = http::App::new(
+    let mut app = http::App::new(
         origin.clone(),
         proxy,
         clerk,
@@ -269,6 +280,7 @@ async fn start(
         max_commit_body,
         max_json_tokens,
     );
+    app.links = links.map(|domain| Arc::new(links::Links::new(domain, directory.clone())));
     #[cfg(test)]
     println!("READY {origin}");
     #[cfg(not(test))]
