@@ -897,6 +897,8 @@ impl Store {
 
     pub fn vault(&self, d: &Value, body: &Value) -> Result<Value> {
         let account = d["account"].as_str().ok_or(Error(403))?;
+        // Agents run on hosts. A copy there could be used to guess the passphrase offline.
+        ensure(d["operator"] == 0, 403)?;
         let fields = body.as_object().ok_or(Error(400))?;
         if fields.is_empty() {
             let sealed = self
