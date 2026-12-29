@@ -20,6 +20,10 @@ const id = fromApp ? sessionStorage.getItem(appSlot) :
 // An unlocked Fleet names the devices to block by their public IDs. Keep them
 // through Clerk's redirect. The names never leave that Fleet.
 const blockSlot = "connect-block";
+const securing = location.pathname === "/login" && location.hash === "#password";
+const passwordSlot = "connect-password";
+if (securing) sessionStorage.setItem(passwordSlot, "1");
+else if (location.pathname !== "/login" || fromApp) sessionStorage.removeItem(passwordSlot);
 const blocking = /^#block=([\w-]{43}(?:\.[\w-]{43}){0,31})$/;
 if (location.pathname === "/login" && blocking.test(location.hash)) {
   sessionStorage.setItem(blockSlot, location.hash.match(blocking)[1]);
@@ -48,7 +52,7 @@ if (service) {
 sessionStorage.removeItem("connect-session");
 if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 window.addEventListener("hashchange", () => {
-  if (/^#[\w-]{43}$/.test(location.hash) || blocking.test(location.hash)) location.reload();
+  if (/^#[\w-]{43}$/.test(location.hash) || blocking.test(location.hash) || location.hash === "#password") location.reload();
 });
 window.addEventListener("pageshow", event => {
   if (event.persisted) location.reload();
@@ -155,6 +159,7 @@ async function signIn() {
     lockTabs(true);
     sessionStorage.removeItem(slot);
     sessionStorage.removeItem(blockSlot);
+    sessionStorage.removeItem(passwordSlot);
     get("app").hidden = true;
     get("devices").replaceChildren();
     get("continue").hidden = get("cancel").hidden = true;
@@ -188,6 +193,7 @@ async function signIn() {
   }
   if (!pairing) {
     get("app").hidden = !app;
+    if (sessionStorage.getItem(passwordSlot)) return secureAccount(clerk, session);
     return listDevices(session);
   }
 
@@ -226,6 +232,48 @@ async function signIn() {
     } finally {
       signOut.disabled = false;
     }
+  });
+}
+
+// Someone else may be signed in to this account. Clerk ends their sessions and
+// Connect the sign-in requests they have started. This session stays.
+async function endOthers(clerk, session) {
+  const others = (await clerk.user.getSessions()).filter(s => s.id !== session.id && s.status === "active");
+  await Promise.all(others.map(s => s.revoke()));
+  const response = await post(session, "signoutothers", {});
+  if (response.status !== 204) throw new Error();
+}
+
+function secureAccount(clerk, session) {
+  const button = get("continue");
+  const signOut = get("sign-out");
+  show(t("Change your account password", "Zmień hasło do konta"),
+    t("Then everyone else signed in to this account gets signed out.", "Potem wylogujemy wszystkie inne osoby zalogowane na to konto."));
+  clerk.mountUserProfile(get("auth"), { routing: "virtual" });
+  button.textContent = t("Sign out everyone else", "Wyloguj wszystkich innych");
+  button.hidden = false;
+  const finish = async () => {
+    if (button.disabled) return;
+    button.disabled = signOut.disabled = true;
+    try {
+      await endOthers(clerk, session);
+      sessionStorage.removeItem(passwordSlot);
+      show(t("Everyone else is signed out", "Wszyscy inni zostali wylogowani"),
+        t("Close this tab and return to Fleet.", "Zamknij tę kartę i wróć do Floty."));
+    } catch {
+      show(t("Couldn’t sign out the others", "Nie udało się wylogować innych"),
+        t("Check your connection and try again.", "Sprawdź połączenie i spróbuj ponownie."));
+    } finally {
+      button.disabled = signOut.disabled = false;
+    }
+  };
+  button.onclick = finish;
+  const saved = user => String(user?.passwordEnabled) + (user?.updatedAt?.getTime() ?? 0);
+  let before = saved(clerk.user);
+  clerk.addListener(({ user }) => {
+    if (!user || saved(user) === before) return;
+    before = saved(user);
+    void finish();
   });
 }
 
@@ -320,6 +368,10 @@ function blockChosen(session, chosen, devices) {
   };
 }
 
+const kindName = kind => ({ host: t("Computer with agents", "Komputer z agentami"), storage: t("Storage", "Dysk"),
+  "browser-host": t("Remote browser", "Zdalna przeglądarka"), browser: t("Nostreka on a computer", "Nostreka na komputerze"),
+  session: t("Phone or web browser", "Telefon lub przeglądarka") })[kind];
+
 async function listDevices(session) {
   const list = get("devices");
   const signOut = get("sign-out");
@@ -336,14 +388,15 @@ async function listDevices(session) {
   show(devices.length ? "Your devices" : "No devices yet",
     "Open Nostreka to unlock conversations. Keep your passphrase private.");
   list.replaceChildren();
-  for (const { id, blocked, online } of devices) {
+  for (const { id, blocked, online, kind, lastUsed, old } of devices) {
     const item = document.createElement("li");
     const button = document.createElement("button");
     const label = document.createElement("strong");
     const state = document.createElement("span");
     label.textContent = id;
-    state.textContent = blocked ? "Block requested" : id === current ? t("This browser", "Ta przeglądarka")
-      : online ? "Online" : "Offline";
+    state.textContent = [kindName(kind), blocked ? t("Blocked", "Zablokowane") : id === current ? t("This browser", "Ta przeglądarka")
+      : online ? "Online" : lastUsed ? t("Last seen ", "Ostatnio ") + new Date(lastUsed).toLocaleDateString(lang) : "Offline",
+      old && t("Old Fleet", "Stara Flota")].filter(Boolean).join(", ");
     button.type = "button";
     button.disabled = blocked;
     button.setAttribute("aria-label", (blocked ? "Blocked " : "Block ") + id);

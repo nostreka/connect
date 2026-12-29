@@ -17,6 +17,7 @@ use crate::quota::Tier;
 use crate::{digest, now, valid_id};
 
 mod browser;
+mod fleets;
 mod people;
 mod push;
 mod updates;
@@ -119,6 +120,12 @@ CREATE TABLE IF NOT EXISTS fleet_events (
   createdAt INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS fleet_events_account ON fleet_events(account, id);
+CREATE TABLE IF NOT EXISTS fleets (
+  id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  login TEXT NOT NULL, createdAt INTEGER NOT NULL,
+  replacedAt INTEGER, restoreUntil INTEGER, joined INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS current_fleet ON fleets(login) WHERE replacedAt IS NULL;
 CREATE INDEX IF NOT EXISTS routes_device ON routes(device);
 CREATE INDEX IF NOT EXISTS routes_issuer ON routes(issuer);
 CREATE INDEX IF NOT EXISTS ended_sessions_until ON ended_sessions(until);
@@ -343,23 +350,29 @@ pub fn verify_owner_block(body: &Value) -> Result<OwnerBlock> {
         valid_id(&req.instance) && valid_id(&req.owner) && valid_id(&req.target),
         400,
     )?;
-    let key = parse_public_key(&req.public_key)?;
+    parse_public_key(&req.public_key)?;
     ensure(ct_eq(&digest(&req.public_key), &req.owner), 400)?;
-    ensure(encoded(&req.signature, 86, 86), 400)?;
-    let sig_bytes = URL_SAFE_NO_PAD
-        .decode(&req.signature)
-        .map_err(|_| Error(400))?;
-    let sig = Signature::from_slice(&sig_bytes).map_err(|_| Error(400))?;
-    let payload = serde_json::to_vec(&[
-        "nostreka/owner-block/1",
-        req.instance.as_str(),
-        req.owner.as_str(),
-        req.target.as_str(),
-    ])?;
-    VerifyingKey::from(&key)
-        .verify(&payload, &sig)
-        .map_err(|_| Error(401))?;
+    verify(
+        &req.public_key,
+        &[
+            "nostreka/owner-block/1",
+            &req.instance,
+            &req.owner,
+            &req.target,
+        ],
+        &req.signature,
+    )?;
     Ok(req)
+}
+
+fn verify(public_key: &str, fields: &[&str], signature: &str) -> Result<()> {
+    let key = parse_public_key(public_key)?;
+    ensure(encoded(signature, 86, 86), 400)?;
+    let bytes = URL_SAFE_NO_PAD.decode(signature).map_err(|_| Error(400))?;
+    let signature = Signature::from_slice(&bytes).map_err(|_| Error(400))?;
+    VerifyingKey::from(&key)
+        .verify(&serde_json::to_vec(fields)?, &signature)
+        .map_err(|_| Error(401))
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -445,14 +458,18 @@ pub fn delete_account(path: &Path, origin: &str, external: &str) -> Result<()> {
         )?;
     }
     drop(identities);
-    // Foreign keys remove hosted routes, update state, push tokens, sync declarations, heads and all block states.
-    let devices = tx.execute("DELETE FROM devices WHERE account=?", [&account])?;
     tx.execute("DELETE FROM identities WHERE account=?", [&account])?;
-    tx.execute("DELETE FROM vaults WHERE account=?", [&account])?;
     tx.execute("DELETE FROM egress WHERE account=?", [&account])?;
     tx.execute("DELETE FROM account_tiers WHERE account=?", [&account])?;
-    let accounts = tx.execute("DELETE FROM accounts WHERE id=?", [&account])?;
-    ensure(accounts + devices > 0, 404)?;
+    let fleets = tx
+        .prepare("SELECT id FROM fleets WHERE login=?1 UNION SELECT ?1")?
+        .query_map([&account], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut erased = 0;
+    for fleet in fleets {
+        erased += fleets::erase(&tx, &fleet)?;
+    }
+    ensure(erased > 0, 404)?;
     tx.commit()?;
     checkpoint(&db)
 }
@@ -603,6 +620,7 @@ impl Store {
             "phoneKeySalt",
             "fleetBox",
             "fleetSender",
+            "signIn",
         ] {
             if !fields.contains(column) {
                 db.execute_batch(&format!("ALTER TABLE devices ADD COLUMN {column} TEXT"))?;
@@ -646,7 +664,7 @@ impl Store {
 
     fn check_allowed(&self, account: &str) -> Result<()> {
         if let Some(ref allowed) = self.allowed {
-            ensure(allowed == account, 403)?;
+            ensure(*allowed == self.login(account)?, 403)?;
         }
         Ok(())
     }
@@ -880,19 +898,58 @@ impl Store {
         })
     }
 
-    pub fn fleet(&self, account: &str, online: impl Fn(&str) -> bool) -> Result<Value> {
+    // Without the passphrase nobody can read the names. The kind and the last
+    // use still let a person recognize a device to block.
+    pub fn fleet(&self, login: &str, online: impl Fn(&str, &str) -> bool) -> Result<Value> {
+        let current = self.current_fleet(login)?;
         let mut stmt = self.db.prepare_cached(
-            "SELECT id, blocked FROM devices WHERE account=?1 AND vaulted=0 AND (expires IS NULL OR expires>?2)
+            "SELECT id, blocked, account, operator, services, sessionLastUsed, lastSeen FROM devices
+             WHERE account IN (SELECT id FROM fleets WHERE login=?1 UNION SELECT ?1)
+             AND vaulted=0 AND (expires IS NULL OR expires>?2)
              AND (temporaryUntil IS NULL OR temporaryUntil>?2) ORDER BY rowid",
         )?;
         let devices = stmt
-            .query_map(params![account, now()], |r| {
+            .query_map(params![login, now()], |r| {
                 let id: String = r.get(0)?;
                 let blocked: bool = r.get(1)?;
-                Ok(json!({"id": id, "blocked": blocked, "online": !blocked && online(&id)}))
+                let account: String = r.get(2)?;
+                let services: String = r.get(4)?;
+                let session: Option<i64> = r.get(5)?;
+                let kind = if r.get::<_, bool>(3)? {
+                    match services.as_str() {
+                        r#"["browser"]"# => "browser-host",
+                        r#"["storage"]"# => "storage",
+                        _ => "host",
+                    }
+                } else if session.is_some() {
+                    "session"
+                } else {
+                    "browser"
+                };
+                let mut row = json!({"id": id, "blocked": blocked, "kind": kind,
+                    "online": !blocked && online(&account, &id)});
+                if let Some(used) = session.or(r.get(6)?) {
+                    row["lastUsed"] = json!(used);
+                }
+                if account != current {
+                    row["old"] = json!(true);
+                }
+                Ok(row)
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"devices": devices}))
+    }
+
+    pub fn device_fleet(&self, login: &str, id: &str) -> Result<String> {
+        let account: Option<String> = self
+            .db
+            .prepare_cached("SELECT account FROM devices WHERE id=?")?
+            .query_row([id], |r| r.get(0))
+            .optional()?
+            .flatten();
+        let account = account.ok_or(Error(404))?;
+        ensure(self.login(&account)? == login, 404)?;
+        Ok(account)
     }
 
     // A request queued after the cutoff cannot revive a session between sweeps.
@@ -1000,6 +1057,10 @@ impl Store {
         // Agents run on hosts. A copy there could be used to guess the passphrase offline.
         ensure(d["operator"] == 0, 403)?;
         let fields = body.as_object().ok_or(Error(400))?;
+        if let Some(fleet) = fields.get("fleet") {
+            ensure(fields.len() == 1, 400)?;
+            return self.old_vault(account, fleet.as_str().ok_or(Error(400))?);
+        }
         if fields.is_empty() {
             let sealed = self
                 .db
@@ -1185,7 +1246,7 @@ impl Store {
             .prepare_cached(
                 "SELECT r.hostAuth, r.deviceAuth FROM routes r JOIN devices h ON h.id=r.host \
                  JOIN devices d ON d.id=r.device \
-                 WHERE r.id=?1 AND r.pending=0 AND (?2 IS NULL OR h.account=?2) \
+                 WHERE r.id=?1 AND r.pending=0 AND (?2 IS NULL OR h.account=?2 OR h.account IN (SELECT id FROM fleets WHERE login=?2)) \
                  AND (r.service!='manage' OR h.contactOnly=0) \
                  AND (d.temporaryUntil IS NULL OR d.temporaryUntil>?3) \
                  AND (d.sessionLastUsed IS NULL OR d.sessionLastUsed>?4) \
@@ -1550,7 +1611,15 @@ impl Store {
         };
         let current = self.state(account)?;
         if ctx.is_pending() {
-            return Ok(json!({ "status": if current.is_some() { "pending" } else { "first" } }));
+            let mut map = Map::new();
+            let status = if current.is_some() {
+                "pending"
+            } else {
+                "first"
+            };
+            map.insert("status".into(), json!(status));
+            self.describe_fleets(ctx, account, &mut map, now_ms)?;
+            return Ok(Value::Object(map));
         }
 
         // An installed computer can look at the whole account. It still gets only
@@ -1576,6 +1645,7 @@ impl Store {
         };
         let roster = self.roster(account, now_ms)?;
         let mut map = Map::new();
+        self.describe_fleets(ctx, account, &mut map, now_ms)?;
         if overview || ctx.operator {
             map.insert(
                 "updates".into(),
@@ -1716,7 +1786,7 @@ impl Store {
             }
         }
         if ctx.operator {
-            map.insert("accountId".into(), json!(account));
+            map.insert("accountId".into(), json!(self.login(account)?));
         }
         if let Some(key_box) = ctx.key_box {
             if let Some((revision, epoch)) = current {
@@ -1738,6 +1808,8 @@ impl Store {
         let key_val = obj.get("key");
         let sidebar = box_val.is_some() || key_val.is_some();
         let account = ctx.account.ok_or(Error(403))?;
+        let fresh = opt_bool(obj, "fresh", false)?;
+        ensure(!fresh || (ctx.is_pending() && !sidebar), 400)?;
         ensure(
             ctx.is_pending() || (sidebar && ctx.manager && ctx.key_box.is_none()),
             403,
@@ -1752,7 +1824,9 @@ impl Store {
         };
 
         self.run_tx(in_tx, |this| {
-            if ctx.is_pending() {
+            if fresh {
+                this.start_fresh(ctx.id, account, now())?;
+            } else if ctx.is_pending() {
                 let changes = this
                     .db
                     .prepare_cached("INSERT OR IGNORE INTO accounts(id) VALUES (?1)")?
@@ -2158,6 +2232,9 @@ impl Store {
                         fleet_box.map(|_| ctx.public_key),
                         id,
                     ])?;
+                if other.operator != 0 {
+                    this.mark_joined(account)?;
+                }
                 if other.operator == 0 && !temporary {
                     this.record_fleet_event(
                         account,
@@ -2205,20 +2282,29 @@ impl Store {
         ensure(ctx.manager, 403)?;
         let id = body["id"].as_str().ok_or(Error(400))?;
         let routes = body["routes"].as_array().ok_or(Error(400))?;
+        let fields = body.as_object().ok_or(Error(400))?;
+        let session = opt_bool(fields, "session", false)?;
         ensure(
-            body.as_object().is_some_and(|o| o.len() == 2)
+            fields.len() == 2 + usize::from(fields.contains_key("session"))
                 && routes.len() <= (tier.devices as usize).saturating_mul(SERVICES.len())
                 && routes.iter().all(|r| r["device"] == id),
             400,
         )?;
         self.run_tx(in_tx, |this| {
+            // A leaked owner key must not add devices to a Fleet that was replaced because of it.
+            let vaulted: bool =
+                this.db
+                    .query_row("SELECT vaulted FROM devices WHERE id=?", [ctx.id], |r| {
+                        r.get(0)
+                    })?;
+            ensure(!vaulted || !this.replaced(account)?, 409)?;
             this.db
                 .execute("UPDATE devices SET vaulted=1 WHERE id=?", [ctx.id])?;
             this.identify_at(id, account, tier.devices, now_ms)?;
             // A computer without any host to reach yet still moves to its own key.
             let count = this.db.execute(
-                "UPDATE devices SET expires=NULL, approvedBy=?1 WHERE id=?2 AND operator=0",
-                params![ctx.id, id],
+                "UPDATE devices SET expires=NULL, approvedBy=?1, sessionLastUsed=?3 WHERE id=?2 AND operator=0",
+                params![ctx.id, id, session.then_some(now_ms)],
             )?;
             ensure(count == 1, 403)?;
             for route in routes {

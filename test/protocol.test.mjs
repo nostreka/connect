@@ -195,7 +195,7 @@ test("Clerk RS256 checks, Origin and account restriction reject wrong identities
   assert.equal((await post(srv, "logout", memberJwt)).status, 204);
   assert.equal((await post(srv, "fleet", memberJwt)).status, 401);
   assert.deepEqual((await post(srv, "fleet", srv.token({ sid: "sess-b" }))).json,
-    { devices: [{ id, blocked: false, online: false }] });
+    { devices: [{ id, kind: "browser", blocked: false, online: false }] });
 });
 
 // Catches a missing portal asset, a license or cache regression, and sign-in and app pages sharing a looser policy.
@@ -1265,9 +1265,9 @@ test("blocking shuts down live v1/v2 and waits for sidebar rotation", { timeout:
   const a = dialWs(t, srv.origin, { id: tet.id, token: tet.a, nonce: opaque() });
   await Promise.all([a.next(), b.next()]);
   assert.deepEqual((await post(srv, "fleet", jwt)).json.devices, [
-    { id: owner.id, online: false, blocked: false },
-    { id: operator.id, online: true, blocked: false },
-    { id: client.id, online: true, blocked: false },
+    { id: owner.id, kind: "browser", online: false, blocked: false },
+    { id: operator.id, kind: "host", online: true, blocked: false },
+    { id: client.id, kind: "browser", online: true, blocked: false },
   ]);
   const status = (await post(srv, "status", client.token)).json;
   assert.equal(status.fleet, 1);
@@ -1286,7 +1286,9 @@ test("blocking shuts down live v1/v2 and waits for sidebar rotation", { timeout:
   assert.equal(await dialWs(t, srv.origin, { ticket: queued.ticket, wire: 2 }, "/v2/relay").closed(), 4003);
   assert.equal(await dialWs(t, srv.origin, { id: host.id, token: host.b, nonce: opaque() }).closed(), 4003);
   assert.equal((await post(srv, "/v2/attach", client.token)).status, 401);
-  assert.deepEqual((await post(srv, "fleet", jwt)).json.devices.at(-1), { id: client.id, blocked: true, online: false });
+  const { lastUsed, ...listed } = (await post(srv, "fleet", jwt)).json.devices.at(-1);
+  assert.ok(lastUsed);
+  assert.deepEqual(listed, { id: client.id, kind: "browser", blocked: true, online: false });
   const current = (await post(srv, "status", operator.token)).json;
   assert.ok(current.devices.some(d => d.id === client.id && d.blocked));
   assert.ok(current.routes.filter(r => r.device === client.id).every(r => r.pending && !r.box));
@@ -2713,7 +2715,9 @@ test("/v1/owner-block verifies WebCrypto P-256 owner signatures, invalidates cha
   assert.equal((await post(srv, "status", computer.token)).status, 401);
   assert.equal((await post(srv, "status", computer.token)).json.code, "revoked");
   const fleet = (await post(srv, "fleet", jwt)).json.devices;
-  assert.deepEqual(fleet.find(d => d.id === computer.id), { id: computer.id, blocked: true, online: false });
+  const { lastUsed, ...listed } = fleet.find(d => d.id === computer.id);
+  assert.ok(lastUsed);
+  assert.deepEqual(listed, { id: computer.id, kind: "browser", blocked: true, online: false });
 
   // Duplicate signed owner-block succeeds with 204.
   assert.equal(await ownerBlock(signed), 204);

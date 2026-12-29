@@ -288,7 +288,10 @@ impl App {
         body: Body,
     ) -> Result<(Request, Option<OwnedSemaphorePermit>)> {
         let signed = action == "owner-block";
-        let session = matches!(action, "fleet" | "block" | "identify" | "logout");
+        let session = matches!(
+            action,
+            "fleet" | "block" | "identify" | "logout" | "signoutothers"
+        );
         let (auth, identity) = if signed {
             (String::new(), None)
         } else {

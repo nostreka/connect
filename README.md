@@ -209,6 +209,26 @@ A phone can keep the vault keys behind its biometrics. Connect never receives th
 
 `fleetEvents` in the status lists `device-added` and `passphrase-changed` from the last 30 days, at most 20 per account. A device does not see what it did itself or what happened before it joined. A passphrase change is listed only with an `actorId`, because a computer asks for the current passphrase first.
 
+### A new Fleet on the same sign-in account
+
+Someone who lost the passphrase and every phone key can start over. Check that `POST /v1/status` advertises `newFleet: 1`. Each Fleet has its own row in `accounts`, so devices, vault, sync and consents stay apart. The `fleets` table names the sign-in account and which Fleet is current. Accounts that never replaced a Fleet have no row there. Tiers and daily allowances count once per sign-in account. A single-account installation admits every Fleet of that account. After the first new Fleet, do not go back to a version without this table.
+
+- A pending device that has signed in sends `{fresh: true}` to `POST /v1/start`. It becomes the owner of an empty Fleet. New sign-ins join the current Fleet. The old one keeps its devices, grants and vault.
+- Devices of a replaced Fleet get `replacement: {at, restored}` in their status, also operators. Clients and pending devices get `oldFleets: [{id, until}]`, the Fleets they can restore.
+- `POST /v1/adopt` also accepts `session: true`, so a phone or a web tab can leave the owner's key in the vault. A vaulted owner of a replaced Fleet cannot adopt.
+- For 30 days `POST /v1/vault` with `{fleet}` returns the vault of a replaced Fleet to any non-operator device of the same sign-in account. `POST /v1/restore` with `{fleet, publicKey, signature}` makes it current again. The old owner signs `["nostreka/fleet-restore/1", instance, fleet, device]` as JSON with ECDSA P-256 and SHA-256, where `device` is the caller. Restoring ends all pending sign-ins, leaves moved computers where they are and cannot be undone by the Fleet it replaces. After 30 days nothing is deleted, but the Fleet can no longer be restored.
+- Starting more Fleets never removes one that has had a computer. Of the replaced Fleets that never had one, the eight newest stay.
+
+A computer changes its Fleet through `POST /v1/move`. Connect keeps each exchange in memory for ten minutes and only passes its messages, up to 32 KiB each.
+
+1. An approved device of a replaced Fleet sends `{op: "open", request}` and gets an `id`. The owner of the current Fleet reads `{op: "list"}` and sends `{op: "answer", id, answer}`. The device polls `{op: "get", id}` and sends `{op: "confirm", id, confirm}`.
+2. Every operator that moves sends `{op: "agree", id, owner}` with its own credential.
+3. The named owner sends `{op: "finish", id, devices, result}`. In one transaction Connect attaches those operators to the new Fleet and withdraws every grant from and to them. Either side can send `{op: "end", id}`.
+
+The clients run CPace on P-256 over these messages, so a six-digit code authenticates both sides and Connect gets one guess per attempt. They bind the exchange to the owner key and to the full IDs of the computer. Connect cannot check that. It guarantees only that both credentials agreed.
+
+`POST /v1/fleet` lists the devices of all Fleets of the sign-in account with `kind` (`host`, `storage`, `browser-host`, `browser` or `session`), `lastUsed` and `old: true` for a replaced Fleet. `POST /v1/signoutothers` with a Clerk session bearer and `{}` ends the pending devices and sessions that other sign-ins of the account started. `/login#password` calls it after a password change and revokes the other Clerk sessions.
+
 ## Coordinate host updates
 
 Connect grants one update slot per account. The slot has no timeout. The host verifies and installs its release locally. Use the device bearer and `Content-Type: application/json` for both endpoints. Build numbers are integers from 0 to 9007199254740991, shared across platforms.

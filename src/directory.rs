@@ -7,6 +7,7 @@ use crate::{
     error::{Error, Result, ensure},
     guests::Links,
     legacy::Pair,
+    moves::Moves,
     now,
     quota::{self, Budget, Limits, Rate, Tier},
     random,
@@ -185,7 +186,7 @@ impl Directory {
                     return Ok(reply);
                 }
             };
-            quota::sync(&s.store.db, &s.limits, tier, account, n)?;
+            s.charge_sync(tier, account, n)?;
             Ok(reply)
         })
         .await
@@ -249,7 +250,8 @@ fn version() -> String {
 }
 
 impl Room {
-    fn new(account: &str, tier: Tier) -> Self {
+    // Every Fleet of a sign-in account draws on the same allowance.
+    fn new(payer: &str, tier: Tier) -> Self {
         Self {
             status: watch::channel(version()).0,
             operators: watch::channel(version()).0,
@@ -258,8 +260,8 @@ impl Room {
             clients: HashMap::new(),
             channels: HashMap::new(),
             legacy: HashMap::new(),
-            budget: Arc::new(Budget::new(account, tier)),
-            guest_budget: Arc::new(Budget::guests(account, tier)),
+            budget: Arc::new(Budget::new(payer, tier)),
+            guest_budget: Arc::new(Budget::guests(payer, tier)),
             guest_opens: Rate::new(crate::guests::GUESTS),
             guest_signals: Rate::new(tier.signals_burst),
             tier,
@@ -330,6 +332,7 @@ pub struct State {
     pub rooms: HashMap<String, Room>,
     pub tickets: Tickets,
     pub links: Links,
+    pub moves: Moves,
     pub busy: HashSet<String>,
     pub limits: Limits,
     pub instance: String,
@@ -377,7 +380,8 @@ impl State {
             id INTEGER PRIMARY KEY CHECK(id=1),instance TEXT NOT NULL,salt TEXT NOT NULL,cutoff INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS identities(
                 external TEXT PRIMARY KEY,account TEXT NOT NULL REFERENCES accounts(id));
-            INSERT OR IGNORE INTO identities SELECT id,id FROM accounts;")?;
+            INSERT OR IGNORE INTO identities SELECT id,id FROM accounts
+                WHERE id NOT IN (SELECT id FROM fleets WHERE id!=login);")?;
                 tx.execute(
                     "INSERT OR IGNORE INTO installation VALUES(1,?,?,?)",
                     params![random(), origin, if legacy { now() } else { 0 }],
@@ -404,6 +408,7 @@ impl State {
             push: None,
             tickets: Tickets::default(),
             links: Links::default(),
+            moves: Moves::default(),
             rooms: HashMap::new(),
             busy: HashSet::new(),
             cleaned: Instant::now(),
@@ -414,14 +419,49 @@ impl State {
         if account.is_empty() {
             return Ok(self.limits.default);
         }
-        self.limits.resolve(&self.store.db, account)
+        self.limits
+            .resolve(&self.store.db, &self.store.login(account)?)
+    }
+
+    fn charge_sync(&self, tier: Tier, account: &str, bytes: usize) -> Result<()> {
+        let payer = self.store.login(account)?;
+        quota::sync(&self.store.db, &self.limits, tier, &payer, bytes)
+    }
+
+    pub fn move_devices(&mut self, devices: &[String], owner: &str, target: &str) -> Result<()> {
+        let tier = self.tier(target)?;
+        let sources = self.access(|s| {
+            let mut sources = HashSet::new();
+            for id in devices {
+                let source = s.store.device_fleet(&s.store.login(target)?, id)?;
+                let partners = s.store.partners(&source)?;
+                sources.insert(s.store.move_operator(id, owner, target, tier.devices)?);
+                for (_, peer) in partners {
+                    s.invalidate(&peer)?;
+                    s.changed(&peer, "person");
+                }
+            }
+            for source in &sources {
+                if let Some(room) = s.rooms.get_mut(source) {
+                    room.leave(devices);
+                }
+                s.invalidate(source)?;
+            }
+            Ok(sources)
+        })?;
+        for source in &sources {
+            self.changed(source, "remove");
+        }
+        self.changed(target, "approve");
+        Ok(())
     }
 
     pub fn room(&mut self, account: &str) -> Result<&mut Room> {
         if !self.rooms.contains_key(account) {
             let tier = self.tier(account)?;
+            let payer = self.store.login(account)?;
             self.rooms
-                .insert(account.to_owned(), Room::new(account, tier));
+                .insert(account.to_owned(), Room::new(&payer, tier));
         }
         let r = self.rooms.get_mut(account).unwrap();
         r.last_seen = Instant::now();
@@ -551,7 +591,9 @@ impl State {
 
     fn session(&mut self, request: &Request, id: &Identity) -> Result<Reply> {
         let id = self.identity(id)?;
-        let account = id.account.as_str();
+        let login = id.account.as_str();
+        let current = self.store.current_fleet(login)?;
+        let account = current.as_str();
         let body = &request.body;
         let fields = body.as_object().ok_or(Error(400))?;
         let action = request.action.as_str();
@@ -566,10 +608,9 @@ impl State {
         match action {
             "fleet" => {
                 ensure(fields.is_empty(), 400)?;
-                let room = self.rooms.get(account);
-                let devices = self
-                    .store
-                    .fleet(account, |device| room.is_some_and(|r| r.online(device)))?;
+                let devices = self.store.fleet(login, |fleet, device| {
+                    self.rooms.get(fleet).is_some_and(|r| r.online(device))
+                })?;
                 return Ok(Reply::Json(devices));
             }
             "logout" => {
@@ -577,19 +618,26 @@ impl State {
                 self.store
                     .end_session(&id.session, now() + crate::clerk::DENY_MS)?;
             }
+            "signoutothers" => {
+                ensure(fields.is_empty(), 400)?;
+                self.access(|s| s.store.end_other_sessions(login, &id.session))?;
+            }
             "identify" | "block" => {
                 let target = body["id"].as_str().ok_or(Error(400))?;
                 ensure(fields.len() == 1 && crate::valid_id(target), 400)?;
                 if action == "identify" {
                     let tier = self.tier(account)?;
                     self.store.identify(target, account, tier.devices)?;
+                    self.store.record_sign_in(target, &id.session)?;
+                    self.changed(account, action);
                 } else {
+                    let account = &self.store.device_fleet(login, target)?;
                     self.access_with_people(account, |s| {
                         s.store.block(account, target)?;
                         s.invalidate(account)
                     })?;
+                    self.changed(account, action);
                 }
-                self.changed(account, action);
             }
             _ => return Err(Error(404)),
         }
@@ -621,6 +669,7 @@ impl State {
         result["peer"] = json!(1);
         result["sessionManage"] = json!(1);
         result["browserSessions"] = json!(1);
+        result["newFleet"] = json!(1);
         result["instance"] = json!(self.instance);
         result["salt"] = json!(self.salt);
         sync::decorate(&self.store.db, d, &mut result)?;
@@ -792,10 +841,22 @@ impl State {
             self.store.clear_fleet_box(&d)?;
             return Ok(Reply::Json(Value::Null));
         }
+        if action == "move" {
+            return Ok(Reply::Json(self.move_action(&d, body)?));
+        }
+        if action == "restore" {
+            let instance = self.instance.clone();
+            let displaced = self.access(|s| s.store.restore_fleet(&d, body, &instance))?;
+            let login = self.store.login(&displaced)?;
+            for fleet in self.store.fleets(&login)? {
+                self.changed(&fleet, "remove");
+            }
+            return Ok(Reply::Json(Value::Null));
+        }
         if action == "vault" {
             let value = self.store.vault(&d, body)?;
             if let Some(sealed) = value["box"].as_str() {
-                quota::sync(&self.store.db, &self.limits, tier, account, sealed.len())?;
+                self.charge_sync(tier, account, sealed.len())?;
             } else {
                 self.changed(account, action);
             }
@@ -825,12 +886,12 @@ impl State {
             return match reply {
                 sync::Reply::Json(v) => {
                     if let Some(b) = v["box"].as_str() {
-                        quota::sync(&self.store.db, &self.limits, tier, account, b.len())?;
+                        self.charge_sync(tier, account, b.len())?;
                     }
                     Ok(Reply::Json(v))
                 }
                 sync::Reply::Binary(b) => {
-                    quota::sync(&self.store.db, &self.limits, tier, account, b.len())?;
+                    self.charge_sync(tier, account, b.len())?;
                     Ok(Reply::Binary(b))
                 }
             };
@@ -865,7 +926,7 @@ impl State {
                 if action == "start" {
                     s.store.db.execute(
                         "INSERT OR IGNORE INTO identities(external,account) VALUES(?1,?1)",
-                        params![account],
+                        params![s.store.login(account)?],
                     )?;
                 } else {
                     s.invalidate(account)?;
@@ -877,7 +938,7 @@ impl State {
         };
         self.changed(account, action);
         if let Some(b) = value["box"].as_str() {
-            quota::sync(&self.store.db, &self.limits, tier, account, b.len())?;
+            self.charge_sync(tier, account, b.len())?;
         }
         Ok(Reply::Json(value))
     }

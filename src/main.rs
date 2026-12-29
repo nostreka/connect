@@ -8,6 +8,7 @@ mod guests;
 mod http;
 mod legacy;
 mod links;
+mod moves;
 mod push;
 mod quota;
 mod relay;
