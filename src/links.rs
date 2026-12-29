@@ -47,6 +47,7 @@ const CHUNK: usize = 32 * 1024;
 /// What an approved computer may publish, from its account tier.
 pub struct Publisher {
     pub account: String,
+    pub payer: String,
     pub device: String,
     pub auth: String,
     pub tier: Tier,
@@ -312,7 +313,7 @@ impl Links {
         let host = Arc::new(Host {
             device: publisher.device.clone(),
             calls,
-            budget: Arc::new(Budget::new(&publisher.account, publisher.tier)),
+            budget: Arc::new(Budget::new(&publisher.payer, publisher.tier)),
         });
         let code = self
             .serve(socket, &publisher, &host, &mut outgoing, &first)

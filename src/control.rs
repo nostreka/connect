@@ -226,6 +226,7 @@ impl State {
         self.may_publish(&auth, &ticket.account)?;
         Ok(crate::links::Publisher {
             tier: self.tier(&ticket.account)?,
+            payer: self.store.login(&ticket.account)?,
             account: ticket.account,
             device: ticket.device,
             auth,
@@ -1283,6 +1284,18 @@ impl Room {
             .collect::<Vec<_>>();
         for key in keys {
             self.close_channel(key, 4000, "expired");
+        }
+    }
+
+    // A moved computer keeps its credential but belongs to another room.
+    pub fn leave(&mut self, devices: &[String]) {
+        let clients = self.clients.iter();
+        let gone: Vec<u64> = clients
+            .filter(|(_, ep)| ep.guest.is_none() && devices.contains(&ep.device))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in gone {
+            self.disconnect(id, 4000);
         }
     }
 
