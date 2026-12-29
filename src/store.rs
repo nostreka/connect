@@ -110,6 +110,15 @@ CREATE TABLE IF NOT EXISTS push_tokens (
   device TEXT UNIQUE NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
   token TEXT UNIQUE NOT NULL, production INTEGER NOT NULL, bundle TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS fleet_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  deviceId TEXT,
+  actorId TEXT,
+  createdAt INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS fleet_events_account ON fleet_events(account, id);
 CREATE INDEX IF NOT EXISTS routes_device ON routes(device);
 CREATE INDEX IF NOT EXISTS routes_issuer ON routes(issuer);
 CREATE INDEX IF NOT EXISTS ended_sessions_until ON ended_sessions(until);
@@ -222,6 +231,10 @@ struct RosterRow {
     vaulted: bool,
     last_seen: Option<i64>,
     contact_only: bool,
+    phone_key_biometry: Option<String>,
+    phone_key_salt: Option<String>,
+    fleet_box: Option<String>,
+    fleet_sender: Option<String>,
 }
 
 struct RouteRef {
@@ -585,6 +598,16 @@ impl Store {
         if !fields.contains("lastSeen") {
             db.execute_batch("ALTER TABLE devices ADD COLUMN lastSeen INTEGER")?;
         }
+        for column in [
+            "phoneKeyBiometry",
+            "phoneKeySalt",
+            "fleetBox",
+            "fleetSender",
+        ] {
+            if !fields.contains(column) {
+                db.execute_batch(&format!("ALTER TABLE devices ADD COLUMN {column} TEXT"))?;
+            }
+        }
         if fields.contains("web") {
             db.execute_batch(
                 "DELETE FROM devices WHERE web!=0; ALTER TABLE devices DROP COLUMN web;",
@@ -685,7 +708,8 @@ impl Store {
     fn roster(&self, account: &str, now_ms: i64) -> Result<Vec<RosterRow>> {
         let mut stmt = self.db.prepare_cached(
             "SELECT id, publicKey, expires, approvedBy, manager, operator, blocked, \
-             services, keyBox IS NOT NULL AS sidebar, sessionLastUsed, build, vaulted, lastSeen, contactOnly \
+             services, keyBox IS NOT NULL AS sidebar, sessionLastUsed, build, vaulted, lastSeen, contactOnly, \
+             phoneKeyBiometry, phoneKeySalt, fleetBox, fleetSender \
              FROM devices WHERE account = ?1 AND (expires IS NULL OR expires > ?2) ORDER BY rowid",
         )?;
         let rows = stmt.query_map(params![account, now_ms], |row| {
@@ -704,6 +728,10 @@ impl Store {
                 vaulted: row.get(11)?,
                 last_seen: row.get(12)?,
                 contact_only: row.get(13)?,
+                phone_key_biometry: row.get(14)?,
+                phone_key_salt: row.get(15)?,
+                fleet_box: row.get(16)?,
+                fleet_sender: row.get(17)?,
             })
         })?;
         let mut out = Vec::new();
@@ -999,12 +1027,27 @@ impl Store {
                 true
             }
         };
-        let count =
-            fields.len() - usize::from(fields.contains_key("generation")) - usize::from(rekey);
+        let actor_id = match fields.get("actorId") {
+            None => None,
+            Some(value) => {
+                ensure(rekey, 400)?;
+                let actor = value.as_str().filter(|s| valid_id(s)).ok_or(Error(400))?;
+                Some(self.verified_actor(account, actor)?)
+            }
+        };
+        let count = fields.len()
+            - usize::from(fields.contains_key("generation"))
+            - usize::from(rekey)
+            - usize::from(actor_id.is_some());
         if let Some(previous) = fields.get("previous") {
             let hash = previous.as_str().ok_or(Error(400))?;
             ensure(count == 2, 400)?;
             self.replace_vault(account, hash, Some(sealed), generation, generation, rekey)?;
+            // A computer changes it after the current one was typed there. The
+            // others ask for the new one anyway. Only a phone can skip that.
+            if let Some(actor) = &actor_id {
+                self.record_fleet_event(account, "passphrase-changed", None, Some(actor), now())?;
+            }
         } else {
             ensure(count == 1 && !rekey, 400)?;
             ensure(generation == 0, 409)?;
@@ -1014,6 +1057,106 @@ impl Store {
             )?;
         }
         Ok(Value::Null)
+    }
+
+    fn vault_salt_prefix(&self, account: &str) -> Result<Option<String>> {
+        let Some(sealed) = self
+            .db
+            .prepare_cached("SELECT box FROM vaults WHERE account=?")?
+            .query_row([account], |r| r.get::<_, String>(0))
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let bytes = URL_SAFE_NO_PAD.decode(&sealed).map_err(|_| Error(500))?;
+        if bytes.len() < 32 {
+            return Ok(None);
+        }
+        Ok(Some(URL_SAFE_NO_PAD.encode(&bytes[..32])))
+    }
+
+    fn verified_actor(&self, account: &str, actor_id: &str) -> Result<String> {
+        let ok = self
+            .db
+            .prepare_cached(
+                "SELECT 1 FROM devices WHERE id=?1 AND account=?2 AND operator=0 AND blocked=0 AND expires IS NULL",
+            )?
+            .query_row(params![actor_id, account], |_| Ok(()))
+            .optional()?
+            .is_some();
+        ensure(ok, 403)?;
+        Ok(actor_id.to_owned())
+    }
+
+    fn record_fleet_event(
+        &self,
+        account: &str,
+        kind: &str,
+        device_id: Option<&str>,
+        actor_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO fleet_events(account,kind,deviceId,actorId,createdAt) VALUES(?1,?2,?3,?4,?5)",
+            )?
+            .execute(params![account, kind, device_id, actor_id, now_ms])?;
+        self.db
+            .prepare_cached(
+                "DELETE FROM fleet_events WHERE account=?1 AND id NOT IN (
+                    SELECT id FROM fleet_events WHERE account=?1 ORDER BY id DESC LIMIT 20
+                )",
+            )?
+            .execute([account])?;
+        Ok(())
+    }
+
+    pub fn set_phone_key(&self, d: &Value, body: &Value) -> Result<bool> {
+        let ctx = DeviceCtx::from_value(d)?;
+        let account = ctx.account.ok_or(Error(403))?;
+        ensure(!ctx.operator && !ctx.is_pending(), 403)?;
+        let obj = body.as_object().ok_or(Error(400))?;
+        if obj.get("enabled") == Some(&Value::Bool(false)) {
+            ensure(obj.len() == 1, 400)?;
+            let changed = self
+                .db
+                .prepare_cached(
+                    "UPDATE devices SET phoneKeyBiometry=NULL, phoneKeySalt=NULL \
+                     WHERE id=?1 AND (phoneKeyBiometry IS NOT NULL OR phoneKeySalt IS NOT NULL)",
+                )?
+                .execute([ctx.id])?;
+            return Ok(changed > 0);
+        }
+        let biometry = obj
+            .get("biometry")
+            .and_then(Value::as_str)
+            .filter(|b| matches!(*b, "face-id" | "biometric"))
+            .ok_or(Error(400))?;
+        let salt = obj
+            .get("salt")
+            .and_then(Value::as_str)
+            .filter(|s| valid_id(s))
+            .ok_or(Error(400))?;
+        ensure(obj.len() == 2, 400)?;
+        let current_salt = self.vault_salt_prefix(account)?.ok_or(Error(409))?;
+        ensure(ct_eq(salt, &current_salt), 409)?;
+        let changed = self
+            .db
+            .prepare_cached(
+                "UPDATE devices SET phoneKeyBiometry=?1, phoneKeySalt=?2 \
+                 WHERE id=?3 AND (phoneKeyBiometry IS NOT ?1 OR phoneKeySalt IS NOT ?2)",
+            )?
+            .execute(params![biometry, salt, ctx.id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_fleet_box(&self, d: &Value) -> Result<()> {
+        let ctx = DeviceCtx::from_value(d)?;
+        ensure(!ctx.operator && !ctx.is_pending(), 403)?;
+        self.db
+            .prepare_cached("UPDATE devices SET fleetBox=NULL, fleetSender=NULL WHERE id=?1")?
+            .execute([ctx.id])?;
+        Ok(())
     }
 
     pub fn authorize(
@@ -1425,6 +1568,12 @@ impl Store {
         let mut contact_only = Vec::new();
         let mut sync_available = false;
         let mut owner_vaulted = false;
+        let mut self_fleet_box: Option<(String, String)> = None;
+        let vault_salt = if !ctx.operator {
+            self.vault_salt_prefix(account)?
+        } else {
+            None
+        };
         let roster = self.roster(account, now_ms)?;
         let mut map = Map::new();
         if overview || ctx.operator {
@@ -1460,6 +1609,11 @@ impl Store {
             if row.contact_only && (visible || routes.iter().any(|r| r["host"] == row.id)) {
                 contact_only.push(row.id.clone());
             }
+            if row.id == ctx.id
+                && let (Some(fb), Some(fs)) = (&row.fleet_box, &row.fleet_sender)
+            {
+                self_fleet_box = Some((fb.clone(), fs.clone()));
+            }
             if !visible {
                 continue;
             }
@@ -1478,6 +1632,15 @@ impl Store {
             });
             if row.vaulted {
                 device["vaulted"] = json!(true);
+            }
+            if !row.blocked
+                && !row.operator
+                && row.expires.is_none()
+                && let (Some(bio), Some(salt), Some(current_salt)) =
+                    (&row.phone_key_biometry, &row.phone_key_salt, &vault_salt)
+                && ct_eq(salt, current_salt)
+            {
+                device["phoneKey"] = json!(bio);
             }
             if let Some(last_used) = row.session_last_used {
                 device["session"] = json!(true);
@@ -1522,6 +1685,35 @@ impl Store {
                 .optional()?
         {
             map.insert("vaultHash".into(), json!(digest(&sealed)));
+        }
+        if let Some((fb, fs)) = self_fleet_box {
+            map.insert("fleetBox".into(), json!({ "box": fb, "sender": fs }));
+        }
+        if !ctx.operator {
+            let cutoff = now_ms - 30 * 86_400_000;
+            let mut stmt = self.db.prepare_cached(
+                // A device learns only what happened after it joined.
+                "SELECT id, kind, deviceId, actorId, createdAt FROM fleet_events \
+                 WHERE account=?1 AND createdAt>?2 \
+                   AND id>COALESCE((SELECT MAX(id) FROM fleet_events WHERE account=?1 AND deviceId=?3), 0) \
+                   AND (deviceId IS NULL OR deviceId!=?3) \
+                   AND (actorId IS NULL OR actorId!=?3) \
+                 ORDER BY id ASC",
+            )?;
+            let events: Vec<Value> = stmt
+                .query_map(params![account, cutoff, ctx.id], |row| {
+                    Ok(json!({
+                        "id": row.get::<_, i64>(0)?,
+                        "kind": row.get::<_, String>(1)?,
+                        "deviceId": row.get::<_, Option<String>>(2)?,
+                        "actorId": row.get::<_, Option<String>>(3)?,
+                        "at": row.get::<_, i64>(4)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            if !events.is_empty() {
+                map.insert("fleetEvents".into(), Value::Array(events));
+            }
         }
         if ctx.operator {
             map.insert("accountId".into(), json!(account));
@@ -1853,6 +2045,23 @@ impl Store {
         let manager = opt_bool(obj, "manager", false)?;
         let temporary = opt_bool(obj, "temporary", false)?;
         let session = opt_bool(obj, "session", false)?;
+        let fleet_box = match obj.get("fleetBox") {
+            None => None,
+            Some(value) => {
+                let s = value
+                    .as_str()
+                    .filter(|s| encoded(s, 40, 64 * 1024))
+                    .ok_or(Error(400))?;
+                Some(s)
+            }
+        };
+        let actor_id = match obj.get("actorId") {
+            None => None,
+            Some(value) => {
+                let actor = value.as_str().filter(|s| valid_id(s)).ok_or(Error(400))?;
+                Some(self.verified_actor(account, actor)?)
+            }
+        };
         let routes: &[Value] = match obj.get("routes") {
             None => &[],
             Some(Value::Array(items)) => {
@@ -1881,7 +2090,12 @@ impl Store {
         ensure(
             valid_id(id)
                 && id != ctx.id
-                && (has_key || trust_operator || manager || session || !routes.is_empty())
+                && (has_key
+                    || trust_operator
+                    || manager
+                    || session
+                    || fleet_box.is_some()
+                    || !routes.is_empty())
                 && routes.iter().all(|r| r["host"] == id || r["device"] == id),
             400,
         )?;
@@ -1931,11 +2145,30 @@ impl Store {
             };
 
             if other.expires.is_some() {
+                ensure(fleet_box.is_none() || other.operator == 0, 403)?;
                 this.db
                     .prepare_cached(
-                        "UPDATE devices SET expires=NULL, approvedBy=?1, manager=?2, sessionLastUsed=?3 WHERE id=?4",
+                        "UPDATE devices SET expires=NULL, approvedBy=?1, manager=?2, sessionLastUsed=?3, fleetBox=?4, fleetSender=?5 WHERE id=?6",
                     )?
-                    .execute(params![ctx.id, i64::from(manager), session.then_some(now_ms), id])?;
+                    .execute(params![
+                        ctx.id,
+                        i64::from(manager),
+                        session.then_some(now_ms),
+                        fleet_box,
+                        fleet_box.map(|_| ctx.public_key),
+                        id,
+                    ])?;
+                if other.operator == 0 && !temporary {
+                    this.record_fleet_event(
+                        account,
+                        "device-added",
+                        Some(id),
+                        actor_id.as_deref(),
+                        now_ms,
+                    )?;
+                }
+            } else {
+                ensure(fleet_box.is_none(), 409)?;
             }
             for route in routes {
                 this.add_route_inner(ctx, account, route, tier.guidance_routes, None)?;
