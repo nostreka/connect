@@ -1943,7 +1943,7 @@ fn phone_approval_delivers_fleet_box_and_notifies_other_devices() -> Result<()> 
     store.vault(&owner_dev, &json!({ "box": vault(1) }))?;
     store.vault(
         &owner_dev,
-        &json!({ "box": vault(2), "previous": digest(&vault(1)), "rekey": true }),
+        &json!({ "box": vault(2), "previous": digest(vault(1)), "rekey": true }),
     )?;
     let web_status = call(&mut store, &new_web, "status", json!({}))?;
     assert!(web_status.get("fleetEvents").is_none());
