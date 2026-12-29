@@ -1782,3 +1782,170 @@ fn owner_block_account_requires_active_vaulted_manager() -> Result<()> {
     let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
     Ok(())
 }
+
+#[test]
+fn phone_key_tracks_vault_salt_and_clears_on_rekey_or_block() -> Result<()> {
+    let mut store = Store::open(Path::new(":memory:"), None)?;
+    let t = now();
+    let owner = link_identified(&mut store, "one", json!({}), t);
+    call(&mut store, &owner, "start", json!({}))?;
+    let phone = link_identified(&mut store, "one", json!({}), t);
+    let desktop = link_identified(&mut store, "one", json!({}), t);
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({ "id": phone.id, "session": true }),
+    )?;
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({ "id": desktop.id, "fleetBox": URL_SAFE_NO_PAD.encode([7u8; 64]) }),
+    )?;
+
+    let mut vault1_bytes = vec![1u8; 64];
+    vault1_bytes[..32].fill(11);
+    let vault1 = URL_SAFE_NO_PAD.encode(&vault1_bytes);
+    let salt1 = URL_SAFE_NO_PAD.encode(&vault1_bytes[..32]);
+    let owner_dev = store.device(&owner.auth)?;
+    store.vault(&owner_dev, &json!({ "box": vault1 }))?;
+
+    let phone_dev = store.device(&phone.auth)?;
+    // Wrong salt is rejected.
+    let bad_salt = URL_SAFE_NO_PAD.encode([99u8; 32]);
+    assert_eq!(
+        store
+            .set_phone_key(
+                &phone_dev,
+                &json!({ "biometry": "face-id", "salt": bad_salt })
+            )
+            .unwrap_err()
+            .0,
+        409
+    );
+    assert!(store.set_phone_key(&phone_dev, &json!({ "biometry": "face-id", "salt": salt1 }))?);
+
+    // Desktop overview sees phoneKey on the phone.
+    let desktop_status = call(&mut store, &desktop, "status", json!({ "overview": true }))?;
+    let phone_row = desktop_status["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == phone.id)
+        .unwrap();
+    assert_eq!(phone_row["phoneKey"], "face-id");
+
+    // Rekeying the vault with a new salt invalidates phoneKey automatically and records a fleetEvent.
+    let mut vault2_bytes = vec![2u8; 64];
+    vault2_bytes[..32].fill(22);
+    let vault2 = URL_SAFE_NO_PAD.encode(&vault2_bytes);
+    store.vault(
+        &owner_dev,
+        &json!({ "box": vault2, "previous": digest(&vault1), "rekey": true, "actorId": phone.id }),
+    )?;
+    let desktop_status = call(&mut store, &desktop, "status", json!({ "overview": true }))?;
+    let phone_row = desktop_status["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == phone.id)
+        .unwrap();
+    assert!(phone_row.get("phoneKey").is_none());
+    let events = desktop_status["fleetEvents"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "passphrase-changed" && e["actorId"] == phone.id)
+    );
+
+    // Re-enabling with new salt works, and blocking the phone removes phoneKey.
+    let salt2 = URL_SAFE_NO_PAD.encode(&vault2_bytes[..32]);
+    assert!(store.set_phone_key(
+        &phone_dev,
+        &json!({ "biometry": "biometric", "salt": salt2 })
+    )?);
+    store.block(&digest("one"), &phone.id)?;
+    let desktop_status = call(&mut store, &desktop, "status", json!({ "overview": true }))?;
+    let phone_row = desktop_status["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == phone.id)
+        .unwrap();
+    assert!(phone_row.get("phoneKey").is_none());
+    Ok(())
+}
+
+#[test]
+fn phone_approval_delivers_fleet_box_and_notifies_other_devices() -> Result<()> {
+    let mut store = Store::open(Path::new(":memory:"), None)?;
+    let t = now();
+    let owner = link_identified(&mut store, "one", json!({}), t);
+    call(&mut store, &owner, "start", json!({}))?;
+    let phone = link_identified(&mut store, "one", json!({}), t);
+    let desktop = link_identified(&mut store, "one", json!({}), t);
+    let new_web = link_identified(&mut store, "one", json!({}), t);
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({ "id": phone.id, "session": true }),
+    )?;
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({ "id": desktop.id, "fleetBox": URL_SAFE_NO_PAD.encode([5u8; 64]) }),
+    )?;
+
+    let handoff = URL_SAFE_NO_PAD.encode([42u8; 64]);
+    call(
+        &mut store,
+        &owner,
+        "approve",
+        json!({ "id": new_web.id, "session": true, "fleetBox": handoff, "actorId": phone.id }),
+    )?;
+
+    // The newly approved web device receives its fleetBox and can clear it.
+    let web_status = call(&mut store, &new_web, "status", json!({}))?;
+    assert_eq!(web_status["fleetBox"]["box"], handoff);
+    assert_eq!(
+        web_status["fleetBox"]["sender"],
+        store.device(&owner.auth)?["publicKey"]
+    );
+    let web_dev = store.device(&new_web.auth)?;
+    store.clear_fleet_box(&web_dev)?;
+    let web_status = call(&mut store, &new_web, "status", json!({}))?;
+    assert!(web_status.get("fleetBox").is_none());
+
+    // Desktop sees the device-added event for new_web (acted by phone), while phone and new_web do not.
+    let desktop_status = call(&mut store, &desktop, "status", json!({ "overview": true }))?;
+    let events = desktop_status["fleetEvents"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["kind"] == "device-added"
+        && e["deviceId"] == new_web.id
+        && e["actorId"] == phone.id));
+
+    let phone_status = call(&mut store, &phone, "status", json!({}))?;
+    assert!(
+        phone_status["fleetEvents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|e| e["deviceId"] != new_web.id)
+    );
+    // It joined last, so nothing that happened before concerns it.
+    assert!(web_status.get("fleetEvents").is_none());
+
+    // A computer that changes the passphrase does not notify anyone, itself included.
+    let owner_dev = store.device(&owner.auth)?;
+    let vault = |byte: u8| URL_SAFE_NO_PAD.encode([byte; 64]);
+    store.vault(&owner_dev, &json!({ "box": vault(1) }))?;
+    store.vault(
+        &owner_dev,
+        &json!({ "box": vault(2), "previous": digest(vault(1)), "rekey": true }),
+    )?;
+    let web_status = call(&mut store, &new_web, "status", json!({}))?;
+    assert!(web_status.get("fleetEvents").is_none());
+    Ok(())
+}

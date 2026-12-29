@@ -782,6 +782,16 @@ impl State {
             }
             return Ok(Reply::Json(Value::Null));
         }
+        if action == "phonekey" {
+            if self.store.set_phone_key(&d, body)? {
+                self.changed(account, action);
+            }
+            return Ok(Reply::Json(Value::Null));
+        }
+        if action == "fleetbox" {
+            self.store.clear_fleet_box(&d)?;
+            return Ok(Reply::Json(Value::Null));
+        }
         if action == "vault" {
             let value = self.store.vault(&d, body)?;
             if let Some(sealed) = value["box"].as_str() {
