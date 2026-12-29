@@ -140,6 +140,8 @@ pub fn guard(db: &Connection, d: &Value, action: &str, body: &Value) -> Result<(
     }
     let target = body["id"].as_str().unwrap_or_default();
     match action {
+        // It leaves this Fleet and its sync data alone.
+        "start" if body["fresh"] == true => Ok(()),
         "approve" if body["key"].is_null() => {
             if body["manager"] == true {
                 supported(db, target)?;
