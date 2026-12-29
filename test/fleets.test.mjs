@@ -172,10 +172,33 @@ test("only the old passphrase restores a Fleet, no later one pushes it out and m
   assert.equal((await post(srv, "status", waiting.token)).status, 401, "a stranger's request ends");
   assert.equal((await status(srv, old.browser)).replacement, undefined);
   assert.equal((await status(srv, old.host)).devices.find(d => d.id === old.host.id).approvedBy, next.owner.id);
-  assert.equal((await status(srv, old.host)).replacement.restored, false);
+  assert.equal((await status(srv, old.host)).replacement.restored, true);
   assert.equal((await post(srv, "adopt", old.owner.token, { id: (await pending(srv)).id, routes: [] })).status, 204);
   await moveHost(srv, old.host, old.owner);
   assert.equal((await status(srv, old.host)).devices.find(d => d.id === old.host.id).approvedBy, old.owner.id);
+});
+
+// Someone with only the sign-in account can prepare several Fleets before the owner notices.
+test("a stranger's earlier Fleet cannot come back after the owner restores theirs", async t => {
+  const srv = await start(t);
+  const mine = srv.token(), theirs = srv.token({ sid: "stranger" });
+  const old = await first(srv, mine);
+  const a = await fleet(srv, theirs, true);
+  const operator = await pending(srv, theirs, { operator: true, services: ["host"] });
+  assert.equal((await post(srv, "approve", a.owner.token, { id: operator.id, trustOperator: true })).status, 204);
+  const b = await fleet(srv, theirs, true);
+  const listed = (await status(srv, b.owner)).oldFleets;
+  assert.equal(listed.length, 2);
+
+  assert.equal((await post(srv, "signoutothers", mine)).status, 204);
+  const asking = await pending(srv, mine);
+  assert.equal(await restore(srv, old.owner, asking, listed[1].id), 204);
+  assert.equal((await status(srv, b.owner)).oldFleets, undefined);
+  assert.equal(await restore(srv, a.owner, b.owner, listed[0].id), 404);
+  assert.equal(await restore(srv, a.owner, a.owner, listed[0].id), 404);
+  assert.equal((await status(srv, old.browser)).replacement, undefined);
+  assert.equal((await status(srv, asking)).status, "pending");
+  assert.equal((await post(srv, "vault", (await pending(srv, mine)).token)).json.box, old.vault);
 });
 
 test("signing out other sessions ends what they started", async t => {

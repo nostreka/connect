@@ -143,7 +143,12 @@ impl Store {
                 })?;
         ensure(manages && !vaulted, 403)?;
         let displaced = self.current_fleet(&login)?;
-        // Whoever started the replacement may be a stranger, so it cannot switch back.
+        // Whoever started the later Fleets may be a stranger, so none of them can switch back.
+        self.db.execute(
+            "UPDATE fleets SET restoreUntil=NULL WHERE login=?1
+             AND rowid>(SELECT rowid FROM fleets WHERE id=?2)",
+            [&login, &req.fleet],
+        )?;
         self.db.execute(
             "UPDATE fleets SET replacedAt=?2, restoreUntil=NULL WHERE id=?1",
             params![displaced, now_ms],
