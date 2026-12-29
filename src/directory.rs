@@ -672,6 +672,18 @@ impl State {
         result["newFleet"] = json!(1);
         result["instance"] = json!(self.instance);
         result["salt"] = json!(self.salt);
+        // A device that has just signed in may see what the sign-in page shows.
+        if body["summary"] == 1
+            && d["operator"] == 0
+            && !d["expires"].is_null()
+            && !account.is_empty()
+        {
+            let login = self.store.login(account)?;
+            let mut list = self.store.fleet(&login, |fleet, device| {
+                self.rooms.get(fleet).is_some_and(|r| r.online(device))
+            })?;
+            result["blockDevices"] = list["devices"].take();
+        }
         sync::decorate(&self.store.db, d, &mut result)?;
         if result["routes"].is_array() {
             if let Some(s) = &self.stun {

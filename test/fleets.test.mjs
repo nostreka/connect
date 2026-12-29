@@ -133,6 +133,12 @@ test("a new Fleet on the same sign-in account leaves the old one working and get
   assert.deepEqual([row(old.host.id).kind, row(old.host.id).old, row(old.browser.id).kind, row(old.browser.id).old,
     row(phone.id).kind], ["host", undefined, "browser", true, "session"]);
   assert.ok(row(phone.id).lastUsed);
+  const signedIn = await pending(srv, jwt);
+  const summary = (await status(srv, signedIn, { summary: 1 })).blockDevices;
+  assert.deepEqual(summary.filter(d => d.id !== signedIn.id).map(d => d.id), devices.map(d => d.id));
+  for (const device of [phone, old.host, await pending(srv)]) {
+    assert.equal((await status(srv, device, { summary: 1 })).blockDevices, undefined);
+  }
   assert.equal((await post(srv, "block", jwt, { id: old.browser.id })).status, 204);
   assert.equal((await post(srv, "status", old.browser.token)).status, 401);
 });

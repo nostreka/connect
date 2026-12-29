@@ -227,7 +227,7 @@ A computer changes its Fleet through `POST /v1/move`. Connect keeps each exchang
 
 The clients run CPace on P-256 over these messages, so a six-digit code authenticates both sides and Connect gets one guess per attempt. They bind the exchange to the owner key and to the full IDs of the computer. Connect cannot check that. It guarantees only that both credentials agreed.
 
-`POST /v1/fleet` lists the devices of all Fleets of the sign-in account with `kind` (`host`, `storage`, `browser-host`, `browser` or `session`), `lastUsed` and `old: true` for a replaced Fleet. `POST /v1/signoutothers` with a Clerk session bearer and `{}` ends the pending devices and sessions that other sign-ins of the account started. `/login#password` calls it after a password change and revokes the other Clerk sessions.
+`POST /v1/fleet` lists the devices of all Fleets of the sign-in account with `kind` (`host`, `storage`, `browser-host`, `browser` or `session`), `lastUsed` and `old: true` for a replaced Fleet. A pending device that has signed in gets the same rows as `blockDevices` when it sends `summary: 1` with `POST /v1/status`. Blocking still takes the sign-in itself. `POST /v1/signoutothers` with a Clerk session bearer and `{}` ends the pending devices and sessions that other sign-ins of the account started. `/login#password` calls it after a password change and revokes the other Clerk sessions.
 
 ## Coordinate host updates
 
